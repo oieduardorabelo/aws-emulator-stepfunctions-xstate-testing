@@ -4,6 +4,8 @@ Test an AWS Step Functions order saga locally against **[AWS Emulator](https://g
 
 See [`POST.md`](POST.md) for the full walkthrough.
 
+![Architecture overview of AWS Emulator Step Functions testing with XState and Bun](assets/architecture-overview.png)
+
 ## Scenarios tested
 
 1. **Happy path (`CONFIRMED`):** Payment and inventory callbacks succeed; DynamoDB reaches `CONFIRMED` with 0 refunds.
@@ -15,6 +17,9 @@ See [`POST.md`](POST.md) for the full walkthrough.
 
 ```plaintext
 .
+├── assets/
+│   ├── architecture-overview.png   # Test flow between Bun, AWS Emulator, and XState
+│   └── order-saga-workflow.png     # 12-state Order Saga diagram
 ├── docker/
 │   └── Dockerfile                  # Builds AWS Emulator from AWS's AL2023 RPM
 ├── workflows/

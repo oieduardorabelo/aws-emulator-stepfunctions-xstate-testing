@@ -30,12 +30,17 @@ Here is how the three source files split the work:
 
 No shell scripts to source environment variables, and no manual `MockConfigFile.json` (Step Functions Local's static mock file).
 
+![Architecture overview of AWS Emulator Step Functions testing with XState and Bun](https://raw.githubusercontent.com/oieduardorabelo/aws-emulator-stepfunctions-xstate-testing/main/assets/architecture-overview.png)
+
 ## Our example
 
 The entire project is in the [aws-emulator-stepfunctions-xstate-testing](https://github.com/oieduardorabelo/aws-emulator-stepfunctions-xstate-testing) repository:
 
 ```plaintext
 aws-emulator-stepfunctions-xstate-testing/
+├── assets/
+│   ├── architecture-overview.png
+│   └── order-saga-workflow.png
 ├── docker/
 │   └── Dockerfile
 ├── workflows/
@@ -53,6 +58,8 @@ aws-emulator-stepfunctions-xstate-testing/
 ```
 
 The workflow models a 12-state order saga in `workflows/order_workflow.asl.json`, written in Amazon States Language (ASL, the JSON format Step Functions uses to define workflows):
+
+![12-state Order Saga workflow diagram in Excalidraw style](https://raw.githubusercontent.com/oieduardorabelo/aws-emulator-stepfunctions-xstate-testing/main/assets/order-saga-workflow.png)
 
 ```plaintext
 RecordOrder (DynamoDB PutItem, attribute_not_exists conditional check)
