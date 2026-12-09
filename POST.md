@@ -1,6 +1,6 @@
 # Exhaustive Step Functions Verification with AWS Emulator and XState
 
-*How to replace TLA+ and TLC for finite Step Functions workflows using XState v5, `@xstate/graph`, weak-fair termination checks, and AWS Emulator with a TypeScript Lambda, DynamoDB, and SQS in one command.*
+*How to simulate TLA+ and TLC for finite Step Functions workflows using XState v5, `@xstate/graph`, weak-fair termination checks, and AWS Emulator with a TypeScript Lambda, DynamoDB, and SQS in one command.*
 
 Suppose you write an order fulfillment workflow in AWS Step Functions. It validates the order with a TypeScript Lambda function, writes an order to DynamoDB, waits for a payment callback over SQS, reserves inventory, and refunds the payment if inventory fails.
 
@@ -25,8 +25,6 @@ TLA+ gives you two main checks via TLC: **safety invariants** (bad states never 
 3. **`assertWeakFairTermination()`** runs a reverse reachability check over `getAdjacencyMap` to prove `<>Terminal` (every reachable state can still finish, zero deadlocks, and zero inescapable cycles).
 4. **XState `transition()`** replays real AWS Emulator `GetExecutionHistory` state names step by step against the same ASL-backed machine.
 
-No JVM, no `.tla` syntax, and no duplicate transition tables to keep in sync.
-
 Here is how the repository separates production workflow code (`src/`) from readable test building blocks (`tests/helpers/`):
 
 | File | Role | What it owns |
@@ -35,11 +33,12 @@ Here is how the repository separates production workflow code (`src/`) from read
 | `src/domain/order-contract.ts` | Domain contract | Shared order statuses, error codes, and amount validation rule |
 | `src/handlers/validate-order.ts` | Lambda source | Synchronous validation handler importing `order-contract.ts` |
 | `src/handlers/process-refund.ts` | SQS Lambda source | SQS Event Source Mapping worker with `ReportBatchItemFailures`, DynamoDB `UpdateItem`, and `SendTaskSuccess` |
+| `infra/main.tf` | Production IaC | Terraform stack deploying DynamoDB, SQS, IAM, Lambdas, Event Source Mapping, and Step Functions |
 | `tests/helpers/model-checker.ts` | Proof building block | Compiles ASL into XState v5, `@xstate/graph` explorer, weak-fair termination, trace verifier, and attestation |
-| `tests/helpers/emulator.ts` | Setup building block | Starts AWS Emulator, bundles the Lambda zip, and provisions AWS resources |
+| `tests/helpers/emulator.ts` | Setup building block | Starts AWS Emulator, bundles Lambda zips, and runs `terraform apply` against the emulator |
 | `tests/helpers/step-functions.ts` | Runner building block | Seeds DynamoDB, drives `StartExecution` and SQS callbacks, and reads side effects |
 
-No shell scripts to source environment variables, no Java runtime, and no `MockConfigFile.json` (Step Functions Local's static mock file).
+No shell scripts to source environment variables, and no `MockConfigFile.json` (Step Functions Local's static mock file).
 
 ![Architecture overview of AWS Emulator Step Functions verification with TypeScript and Bun](https://raw.githubusercontent.com/oieduardorabelo/aws-emulator-stepfunctions-xstate-testing/main/assets/architecture-overview.png)
 
@@ -56,6 +55,8 @@ aws-emulator-stepfunctions-xstate-testing/
 │   │   ├── process-refund.ts
 │   │   └── validate-order.ts
 │   └── order_workflow.asl.json
+├── infra/
+│   └── main.tf
 ├── tests/
 │   ├── helpers/
 │   │   ├── model-checker.ts
@@ -197,12 +198,35 @@ ENTRYPOINT ["aws-emulator"]
 You do not have to build the image or export credentials by hand. `createEmulatorClients()` in `tests/helpers/emulator.ts` handles it:
 
 1. Checks `https://127.0.0.1:9297/__admin/health` using `~/.aws/emulator/9297/ca.pem`.
-2. If the emulator is not running, builds `aws-emulator:latest` for your CPU architecture if missing, mounts `~/.aws/emulator` into the container, starts it on `127.0.0.1:9297` with `--telemetry off`, and waits for `/__admin/health`. On startup, the container writes its self-signed `ca.pem` and `emulator_credentials` into that mounted folder.
+2. If the emulator is not running, builds `aws-emulator:latest` for your CPU architecture, and mounts `~/.aws/emulator` into the container, starts it on `127.0.0.1:9297` with `--telemetry off`, and waits for `/__admin/health`. On startup, the container writes its self-signed `ca.pem` and `emulator_credentials` into that mounted folder.
 3. Reads `emulator_credentials` and `ca.pem`, and configures `IAMClient`, `LambdaClient`, `DynamoDBClient`, `SQSClient`, and `SFNClient` with `disableHostPrefix: true`.
 
 The `disableHostPrefix: true` flag stops AWS SDK v3 from prepending prefixes to `127.0.0.1` on Step Functions operations like `StartSyncExecution` (which would otherwise look up `sync-127.0.0.1` and fail to resolve).
 
-Next, `provisionOrderWorkflow()` in `tests/helpers/emulator.ts` bundles both Lambda handlers (`src/handlers/validate-order.ts` and `src/handlers/process-refund.ts`) with `Bun.build` (`target: "node"`, `external: ["@aws-sdk/*"]`), zips them with `fflate`, deploys both `nodejs22.x` functions (waiting for `Active` via `waitUntilFunctionActiveV2`), creates the DynamoDB table (waiting for `ACTIVE`), creates three SQS queues (`payment`, `inventory`, `refund`), attaches an SQS Event Source Mapping (`ReportBatchItemFailures`) onto `process-refund` (waiting until `Enabled`), wires scoped IAM roles, and creates the `STANDARD` state machine from `src/order_workflow.asl.json`.
+Next, `provisionOrderWorkflow()` in `tests/helpers/emulator.ts` stops writing imperative AWS SDK setup calls and instead deploys real infrastructure via **Terraform** (`infra/main.tf`):
+
+1. Bundles `src/handlers/validate-order.ts` and `src/handlers/process-refund.ts` with `Bun.build` (`target: "node"`, `external: ["@aws-sdk/*"]`) and writes `.cache/dist/*.zip`.
+2. Points `terraform init` and `terraform apply` directly at AWS Emulator using `AWS_ENDPOINT_URL`, `AWS_CA_BUNDLE`, `AWS_SHARED_CREDENTIALS_FILE`, and `AWS_EC2_METADATA_DISABLED=true`.
+3. Lets `infra/main.tf` create the DynamoDB table, three SQS queues, scoped IAM roles and policies, both `nodejs22.x` Lambdas, the SQS Event Source Mapping (`ReportBatchItemFailures`), and the Step Functions state machine (`templatefile("../src/order_workflow.asl.json", ...)`).
+4. Reads `terraform output -json` and waits for the Event Source Mapping to reach `Enabled`.
+
+```hcl
+resource "aws_sfn_state_machine" "order_workflow" {
+  name     = "order-workflow-${var.name_prefix}"
+  role_arn = aws_iam_role.sfn_order.arn
+  type     = "STANDARD"
+
+  definition = templatefile("${path.module}/../src/order_workflow.asl.json", {
+    VALIDATE_ORDER_FN_ARN = aws_lambda_function.validate_order.arn
+    ORDERS_TABLE_NAME     = aws_dynamodb_table.orders.name
+    PAYMENT_QUEUE_URL     = aws_sqs_queue.payment.url
+    INVENTORY_QUEUE_URL   = aws_sqs_queue.inventory.url
+    REFUND_QUEUE_URL      = aws_sqs_queue.refund.url
+  })
+
+  depends_on = [aws_iam_role_policy.sfn_order]
+}
+```
 
 ## Step 3: Execute every path and verify traces as building blocks
 
@@ -229,7 +253,7 @@ Finally, `buildCoverageAttestation()` checks that **100% of the 14 ASL states** 
 
 ## Run everything in one command
 
-With Docker running and Bun installed (and no Java, AWS account, or environment setup):
+With Docker running, Terraform (`>= 1.6`), and Bun installed (and no Java, AWS account, or manual environment setup):
 
 ```bash
 bun run verify
@@ -241,25 +265,25 @@ This runs `bun install`, `tsc --noEmit`, proves invariants and weak-fair termina
 $ bun install && bun run typecheck && bun test --timeout 120000
 bun install v1.4.5 (a7733435c)
 
-Checked 42 installs across 43 packages (no changes) [4.00ms]
+Checked 42 installs across 43 packages (no changes) [5.00ms]
 $ tsc --noEmit
 bun test v1.4.5 (a7733435c)
 
 tests/order-workflow.test.ts:
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 1: Model checker proves invariants and weak-fair termination [0.12ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=0_pay=NONE_inv=NONE [582.13ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=DECLINE_inv=NONE [557.29ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=SUCCEED [584.19ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=UNAVAILABLE [578.86ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=0_pay=NONE_inv=NONE [565.70ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=100_pay=NONE_inv=NONE [557.90ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects illegal trace skipping RefundPayment [0.91ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects incomplete non-terminal trace [0.34ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Refund SQS worker reports partial batch failures without crashing valid handlers [8.15ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 1: Model checker proves invariants and weak-fair termination [0.01ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=0_pay=NONE_inv=NONE [572.56ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=DECLINE_inv=NONE [582.87ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=SUCCEED [587.77ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=UNAVAILABLE [575.93ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=0_pay=NONE_inv=NONE [550.75ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=100_pay=NONE_inv=NONE [569.49ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects illegal trace skipping RefundPayment [1.16ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects incomplete non-terminal trace [0.43ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Refund SQS worker reports partial batch failures without crashing valid handlers [10.99ms]
 
 === Verification Attestation ===
 {
-  "generatedAt": "2026-12-09T06:58:10.175Z",
+  "generatedAt": "2026-12-09T07:14:03.092Z",
   "aslSha256": "57bfb2f8666037b4e0939c94bd1e4e6d3a463862aca66397c4ff29f09a152a60",
   "modelCheck": {
     "distinctStates": 19,
@@ -299,12 +323,12 @@ tests/order-workflow.test.ts:
     "pathCoveragePercent": 100
   }
 }
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 4: Attests 100% ASL state and path coverage [1.30ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 4: Attests 100% ASL state and path coverage [0.88ms]
 
  11 pass
  0 fail
  51 expect() calls
-Ran 11 tests across 1 file. [8.71s]
+Ran 11 tests across 1 file. [15.46s]
 ```
 
 ## The sharp edges
@@ -323,7 +347,9 @@ Ran 11 tests across 1 file. [8.71s]
 
 **Set `ResultPath` explicitly on Lambda, DynamoDB, and SQS tasks:** Omitting `ResultPath` replaces the state input payload (`$`) with the task response and drops `$.orderId` and `$.amount` for downstream states.
 
-**Do not treat AWS Emulator as an IAM security test:** `tests/helpers/emulator.ts` attaches scoped execution roles for API parity, but AWS documents that AWS Emulator should not be used to test security boundaries. Test least-privilege IAM policies against real AWS.
+**Reset stale local Terraform state when the emulator restarts:** Because AWS Emulator stores every resource only in memory, restarting the container wipes deployed tables, queues, functions, and roles. Checking `DescribeStateMachine` before `terraform apply` (and deleting stale `.cache/terraform/terraform.tfstate` when unreachable) keeps Terraform runs idempotent while still doing real drift detection on a warm emulator.
+
+**Do not treat AWS Emulator as an IAM security test:** `infra/main.tf` attaches scoped IAM roles for API parity, but AWS documents that AWS Emulator should not be used to test security boundaries. Test least-privilege IAM policies against real AWS.
 
 ## Trade-offs
 

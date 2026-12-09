@@ -1,24 +1,21 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { CreateTableCommand, DynamoDBClient, waitUntilTableExists } from "@aws-sdk/client-dynamodb";
-import { CreateRoleCommand, IAMClient, PutRolePolicyCommand } from "@aws-sdk/client-iam";
-import {
-  CreateEventSourceMappingCommand,
-  CreateFunctionCommand,
-  GetEventSourceMappingCommand,
-  LambdaClient,
-  waitUntilFunctionActiveV2,
-} from "@aws-sdk/client-lambda";
-import { CreateStateMachineCommand, SFNClient } from "@aws-sdk/client-sfn";
-import { CreateQueueCommand, GetQueueAttributesCommand, SQSClient } from "@aws-sdk/client-sqs";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { IAMClient } from "@aws-sdk/client-iam";
+import { LambdaClient, ListEventSourceMappingsCommand } from "@aws-sdk/client-lambda";
+import { DescribeStateMachineCommand, SFNClient } from "@aws-sdk/client-sfn";
+import { SQSClient } from "@aws-sdk/client-sqs";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 import { zipSync } from "fflate";
 
 const ROOT_DIR = resolve(import.meta.dir, "../..");
 const DOCKER_DIR = join(ROOT_DIR, "docker");
-const ASL_PATH = join(ROOT_DIR, "src", "order_workflow.asl.json");
+const INFRA_DIR = join(ROOT_DIR, "infra");
+const DIST_DIR = join(ROOT_DIR, ".cache", "dist");
+const TF_STATE_DIR = join(ROOT_DIR, ".cache", "terraform");
+const TF_STATE_PATH = join(TF_STATE_DIR, "terraform.tfstate");
 const VALIDATE_HANDLER_PATH = join(ROOT_DIR, "src", "handlers", "validate-order.ts");
 const REFUND_HANDLER_PATH = join(ROOT_DIR, "src", "handlers", "process-refund.ts");
 
@@ -139,21 +136,35 @@ export async function createEmulatorClients(): Promise<EmulatorClients> {
   };
 }
 
-async function createServiceRole(iam: IAMClient, roleName: string, servicePrincipal: string): Promise<string> {
-  const resp = await iam.send(
-    new CreateRoleCommand({
-      RoleName: roleName,
-      AssumeRolePolicyDocument: JSON.stringify({
-        Version: "2012-10-17",
-        Statement: [{ Effect: "Allow", Principal: { Service: servicePrincipal }, Action: "sts:AssumeRole" }],
-      }),
-    }),
-  );
-  if (!resp.Role?.Arn) throw new Error(`CreateRole ${roleName} returned no Arn`);
-  return resp.Role.Arn;
+function resolveTerraformBin(): string {
+  const fromPath = Bun.which("terraform");
+  if (fromPath) return fromPath;
+  const miseShim = join(homedir(), ".local", "share", "mise", "shims", "terraform");
+  if (existsSync(miseShim)) return miseShim;
+  throw new Error("terraform CLI not found on PATH or ~/.local/share/mise/shims/terraform");
 }
 
-async function bundleLambdaZip(entrypoint: string): Promise<Uint8Array> {
+function runTerraform(args: readonly string[]): string {
+  const tfBin = resolveTerraformBin();
+  const proc = Bun.spawnSync([tfBin, `-chdir=${INFRA_DIR}`, ...args], {
+    stdout: "pipe",
+    stderr: "pipe",
+    env: {
+      ...process.env,
+      AWS_ENDPOINT_URL: ENDPOINT,
+      AWS_REGION: process.env["AWS_REGION"] ?? "us-east-1",
+      AWS_CA_BUNDLE: CA_PATH,
+      AWS_SHARED_CREDENTIALS_FILE: CREDS_PATH,
+      AWS_EC2_METADATA_DISABLED: "true",
+    },
+  });
+  if (proc.exitCode !== 0) {
+    throw new Error(`terraform ${args[0]} failed:\n${new TextDecoder().decode(proc.stderr)}`);
+  }
+  return new TextDecoder().decode(proc.stdout).trim();
+}
+
+async function bundleLambdaZipToDisk(entrypoint: string, outPath: string): Promise<void> {
   const bundle = await Bun.build({
     entrypoints: [entrypoint],
     target: "node",
@@ -161,151 +172,77 @@ async function bundleLambdaZip(entrypoint: string): Promise<Uint8Array> {
     external: ["@aws-sdk/*"],
   });
   const jsBytes = new TextEncoder().encode(await bundle.outputs[0]!.text());
-  return zipSync({ "index.mjs": jsBytes });
+  writeFileSync(outPath, zipSync({ "index.mjs": jsBytes }));
 }
 
-async function waitForEventSourceEnabled(lambda: LambdaClient, uuid: string): Promise<void> {
+async function waitForFunctionEventSourceEnabled(lambda: LambdaClient, functionName: string): Promise<void> {
   for (let i = 0; i < 30; i++) {
-    const mapping = await lambda.send(new GetEventSourceMappingCommand({ UUID: uuid }));
-    if (mapping.State === "Enabled") return;
+    const resp = await lambda.send(new ListEventSourceMappingsCommand({ FunctionName: functionName }));
+    const mapping = resp.EventSourceMappings?.[0];
+    if (mapping?.State === "Enabled") return;
     await Bun.sleep(400);
   }
-  throw new Error(`Timed out waiting for event source mapping ${uuid} to become Enabled`);
+  throw new Error(`Timed out waiting for event source mapping on "${functionName}" to become Enabled`);
+}
+
+function readTerraformOutputs(): ProvisionedWorkflow {
+  const raw = runTerraform(["output", "-json", `-state=${TF_STATE_PATH}`]);
+  const parsed = JSON.parse(raw) as Record<string, { value: string }>;
+  return {
+    tableName: parsed["table_name"]!.value,
+    paymentQueueUrl: parsed["payment_queue_url"]!.value,
+    inventoryQueueUrl: parsed["inventory_queue_url"]!.value,
+    refundQueueUrl: parsed["refund_queue_url"]!.value,
+    processRefundFnName: parsed["process_refund_fn_name"]!.value,
+    stateMachineArn: parsed["state_machine_arn"]!.value,
+  };
+}
+
+async function hasLiveState(clients: EmulatorClients): Promise<boolean> {
+  if (!existsSync(TF_STATE_PATH)) return false;
+  try {
+    const existing = readTerraformOutputs();
+    await clients.sfn.send(new DescribeStateMachineCommand({ stateMachineArn: existing.stateMachineArn }));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function provisionOrderWorkflow(clients: EmulatorClients): Promise<ProvisionedWorkflow> {
-  const runId = crypto.randomUUID().slice(0, 8);
-  const tableName = `orders-${runId}`;
-  const sfnRoleName = `sfn-order-role-${runId}`;
-  const refundWorkerRoleName = `lambda-refund-role-${runId}`;
-  const validateFnName = `validate-order-${runId}`;
-  const refundFnName = `process-refund-${runId}`;
-
-  const [validateZip, refundZip, tableResp, payQ, invQ, refQ, lambdaRoleArn, refundRoleArn, sfnRoleArn] =
-    await Promise.all([
-      bundleLambdaZip(VALIDATE_HANDLER_PATH),
-      bundleLambdaZip(REFUND_HANDLER_PATH),
-      clients.dynamodb.send(
-        new CreateTableCommand({
-          TableName: tableName,
-          AttributeDefinitions: [{ AttributeName: "orderId", AttributeType: "S" }],
-          KeySchema: [{ AttributeName: "orderId", KeyType: "HASH" }],
-          BillingMode: "PAY_PER_REQUEST",
-        }),
-      ),
-      clients.sqs.send(new CreateQueueCommand({ QueueName: `payment-${runId}` })),
-      clients.sqs.send(new CreateQueueCommand({ QueueName: `inventory-${runId}` })),
-      clients.sqs.send(new CreateQueueCommand({ QueueName: `refund-${runId}` })),
-      createServiceRole(clients.iam, `lambda-validate-role-${runId}`, "lambda.amazonaws.com"),
-      createServiceRole(clients.iam, refundWorkerRoleName, "lambda.amazonaws.com"),
-      createServiceRole(clients.iam, sfnRoleName, "states.amazonaws.com"),
-    ]);
-
-  await waitUntilTableExists({ client: clients.dynamodb, maxWaitTime: 30 }, { TableName: tableName });
-
-  const queueUrls = [payQ.QueueUrl!, invQ.QueueUrl!, refQ.QueueUrl!];
-  const queueArns = await Promise.all(
-    queueUrls.map(async (QueueUrl) => {
-      const a = await clients.sqs.send(new GetQueueAttributesCommand({ QueueUrl, AttributeNames: ["QueueArn"] }));
-      return a.Attributes!["QueueArn"]!;
-    }),
-  );
-  const refundQueueArn = queueArns[2]!;
-  const tableArn = tableResp.TableDescription!.TableArn!;
-
-  await clients.iam.send(
-    new PutRolePolicyCommand({
-      RoleName: refundWorkerRoleName,
-      PolicyName: "RefundWorkerPermissions",
-      PolicyDocument: JSON.stringify({
-        Version: "2012-10-17",
-        Statement: [
-          {
-            Effect: "Allow",
-            Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
-            Resource: refundQueueArn,
-          },
-          { Effect: "Allow", Action: ["dynamodb:UpdateItem"], Resource: tableArn },
-          { Effect: "Allow", Action: ["states:SendTaskSuccess", "states:SendTaskFailure"], Resource: "*" },
-        ],
-      }),
-    }),
-  );
-
-  const [validateFnResp] = await Promise.all([
-    clients.lambda.send(
-      new CreateFunctionCommand({
-        FunctionName: validateFnName,
-        Runtime: "nodejs22.x",
-        Role: lambdaRoleArn,
-        Handler: "index.handler",
-        Code: { ZipFile: validateZip },
-      }),
-    ),
-    clients.lambda.send(
-      new CreateFunctionCommand({
-        FunctionName: refundFnName,
-        Runtime: "nodejs22.x",
-        Role: refundRoleArn,
-        Handler: "index.handler",
-        Code: { ZipFile: refundZip },
-        Environment: { Variables: { ORDERS_TABLE_NAME: tableName } },
-      }),
-    ),
-  ]);
+  mkdirSync(DIST_DIR, { recursive: true });
+  mkdirSync(TF_STATE_DIR, { recursive: true });
 
   await Promise.all([
-    waitUntilFunctionActiveV2({ client: clients.lambda, maxWaitTime: 30 }, { FunctionName: validateFnName }),
-    waitUntilFunctionActiveV2({ client: clients.lambda, maxWaitTime: 30 }, { FunctionName: refundFnName }),
+    bundleLambdaZipToDisk(VALIDATE_HANDLER_PATH, join(DIST_DIR, "validate-order.zip")),
+    bundleLambdaZipToDisk(REFUND_HANDLER_PATH, join(DIST_DIR, "process-refund.zip")),
   ]);
 
-  const esm = await clients.lambda.send(
-    new CreateEventSourceMappingCommand({
-      FunctionName: refundFnName,
-      EventSourceArn: refundQueueArn,
-      BatchSize: 5,
-      FunctionResponseTypes: ["ReportBatchItemFailures"],
-    }),
-  );
-  await waitForEventSourceEnabled(clients.lambda, esm.UUID!);
+  if (!existsSync(join(INFRA_DIR, ".terraform"))) {
+    runTerraform(["init", "-input=false"]);
+  }
 
-  await clients.iam.send(
-    new PutRolePolicyCommand({
-      RoleName: sfnRoleName,
-      PolicyName: "OrderWorkflowPermissions",
-      PolicyDocument: JSON.stringify({
-        Version: "2012-10-17",
-        Statement: [
-          { Effect: "Allow", Action: ["lambda:InvokeFunction"], Resource: validateFnResp.FunctionArn! },
-          { Effect: "Allow", Action: ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource: tableArn },
-          { Effect: "Allow", Action: ["sqs:SendMessage"], Resource: queueArns },
-        ],
-      }),
-    }),
-  );
+  // AWS Emulator is in-memory; reset stale Terraform state if the container restarted.
+  const prefixPath = join(TF_STATE_DIR, "name-prefix.txt");
+  let namePrefix: string;
+  if (await hasLiveState(clients) && existsSync(prefixPath)) {
+    namePrefix = readFileSync(prefixPath, "utf-8").trim();
+  } else {
+    rmSync(TF_STATE_PATH, { force: true });
+    rmSync(`${TF_STATE_PATH}.backup`, { force: true });
+    namePrefix = crypto.randomUUID().slice(0, 8);
+    writeFileSync(prefixPath, `${namePrefix}\n`, "utf-8");
+  }
 
-  const definition = readFileSync(ASL_PATH, "utf-8")
-    .replaceAll("${VALIDATE_ORDER_FN_ARN}", validateFnResp.FunctionArn!)
-    .replaceAll("${ORDERS_TABLE_NAME}", tableName)
-    .replaceAll("${PAYMENT_QUEUE_URL}", payQ.QueueUrl!)
-    .replaceAll("${INVENTORY_QUEUE_URL}", invQ.QueueUrl!)
-    .replaceAll("${REFUND_QUEUE_URL}", refQ.QueueUrl!);
+  runTerraform([
+    "apply",
+    "-auto-approve",
+    "-input=false",
+    `-state=${TF_STATE_PATH}`,
+    `-var=name_prefix=${namePrefix}`,
+  ]);
 
-  const sm = await clients.sfn.send(
-    new CreateStateMachineCommand({
-      name: `order-workflow-${runId}`,
-      definition,
-      roleArn: sfnRoleArn,
-      type: "STANDARD",
-    }),
-  );
-
-  return {
-    tableName,
-    paymentQueueUrl: payQ.QueueUrl!,
-    inventoryQueueUrl: invQ.QueueUrl!,
-    refundQueueUrl: refQ.QueueUrl!,
-    processRefundFnName: refundFnName,
-    stateMachineArn: sm.stateMachineArn!,
-  };
+  const workflow = readTerraformOutputs();
+  await waitForFunctionEventSourceEnabled(clients.lambda, workflow.processRefundFnName);
+  return workflow;
 }
