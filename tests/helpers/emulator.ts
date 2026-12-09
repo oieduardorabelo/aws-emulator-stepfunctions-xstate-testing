@@ -8,9 +8,9 @@ import { CreateStateMachineCommand, SFNClient } from "@aws-sdk/client-sfn";
 import { CreateQueueCommand, GetQueueAttributesCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
 
-const ROOT_DIR = resolve(import.meta.dir, "..");
+const ROOT_DIR = resolve(import.meta.dir, "../..");
 const DOCKER_DIR = join(ROOT_DIR, "docker");
-const ASL_PATH = join(ROOT_DIR, "workflows", "order_workflow.asl.json");
+const ASL_PATH = join(ROOT_DIR, "src", "order_workflow.asl.json");
 
 const PORT = Number.parseInt(process.env["AWS_EMULATOR_PORT"] ?? "9297", 10);
 const ENDPOINT = `https://127.0.0.1:${PORT}`;

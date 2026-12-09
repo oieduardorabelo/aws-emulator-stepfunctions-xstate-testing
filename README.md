@@ -15,21 +15,24 @@ See [`POST.md`](POST.md) for the full walkthrough.
 
 ## Layout
 
+`src/` holds your Step Functions workflow and XState specification; everything under `tests/` is the AWS Emulator test harness and runner.
+
 ```plaintext
 .
+├── src/
+│   ├── order_workflow.asl.json     # 12-state Step Functions ASL definition
+│   └── order-machine.ts            # XState v5 specification & safety invariants
+├── tests/
+│   ├── helpers/
+│   │   ├── emulator.ts             # Auto-starts AWS Emulator & provisions AWS resources
+│   │   ├── runner.ts               # Procedural Step Functions + SQS callback runner
+│   │   └── trace-verifier.ts       # Extracts GetExecutionHistory & replays XState
+│   └── order-workflow.test.ts      # 4 end-to-end scenarios + 3 XState verifier unit tests
+├── docker/
+│   └── Dockerfile                  # Builds AWS Emulator from AWS's AL2023 RPM
 ├── assets/
 │   ├── architecture-overview.png   # Test flow between Bun, AWS Emulator, and XState
 │   └── order-saga-workflow.png     # 12-state Order Saga diagram
-├── docker/
-│   └── Dockerfile                  # Builds AWS Emulator from AWS's AL2023 RPM
-├── workflows/
-│   └── order_workflow.asl.json     # 12-state Step Functions ASL definition
-├── src/
-│   ├── emulator.ts                 # Auto-starts AWS Emulator & provisions AWS resources
-│   ├── order-machine.ts            # XState v5 specification & GetExecutionHistory verifier
-│   └── runner.ts                   # Procedural Step Functions + SQS callback runner
-├── tests/
-│   └── order-workflow.test.ts      # 4 end-to-end scenarios + 3 XState verifier unit tests
 ├── POST.md
 ├── README.md
 ├── package.json

@@ -20,13 +20,15 @@ This guide walks you through the setup. We build a small Step Functions order sa
 
 Why keep XState in the loop when `bun test` already checks the final DynamoDB row and SQS queue? Because `bun test` checks *what* ended up in AWS resources, while XState checks *how* the execution got there, catching an accidental workflow edit that skips `MarkPaid` or `RefundPayment` or leaves a trace incomplete.
 
-Here is how the three source files split the work:
+Here is how the repository separates workflow code (`src/`) from test harness boilerplate (`tests/helpers/`):
 
-| File | What it owns |
-|---|---|
-| `src/emulator.ts` | Auto-starts AWS Emulator in Docker, configures AWS SDK v3, and provisions IAM, DynamoDB, SQS, and Step Functions |
-| `src/runner.ts` | Runs `StartExecution`, answers SQS `.waitForTaskToken` callbacks, and reads DynamoDB and SQS |
-| `src/order-machine.ts` | XState v5 specification, safety invariants, and `GetExecutionHistory` verifier |
+| File | Role | What it owns |
+|---|---|---|
+| `src/order_workflow.asl.json` | Workflow source | Step Functions state machine definition (`Choice`, `Catch`, callbacks) |
+| `src/order-machine.ts` | Workflow spec | XState v5 state machine and 4 safety invariants |
+| `tests/helpers/emulator.ts` | Test boilerplate | Auto-starts AWS Emulator in Docker and provisions IAM, DynamoDB, SQS, and Step Functions |
+| `tests/helpers/runner.ts` | Test boilerplate | Drives `StartExecution`, replies to SQS `.waitForTaskToken` callbacks, and reads DynamoDB/SQS |
+| `tests/helpers/trace-verifier.ts` | Test boilerplate | Extracts `GetExecutionHistory` events and replays them through XState |
 
 No shell scripts to source environment variables, and no manual `MockConfigFile.json` (Step Functions Local's static mock file).
 
@@ -38,26 +40,27 @@ The entire project is in the [aws-emulator-stepfunctions-xstate-testing](https:/
 
 ```plaintext
 aws-emulator-stepfunctions-xstate-testing/
+├── src/
+│   ├── order_workflow.asl.json
+│   └── order-machine.ts
+├── tests/
+│   ├── helpers/
+│   │   ├── emulator.ts
+│   │   ├── runner.ts
+│   │   └── trace-verifier.ts
+│   └── order-workflow.test.ts
 ├── assets/
 │   ├── architecture-overview.png
 │   └── order-saga-workflow.png
 ├── docker/
 │   └── Dockerfile
-├── workflows/
-│   └── order_workflow.asl.json
-├── src/
-│   ├── emulator.ts
-│   ├── order-machine.ts
-│   └── runner.ts
-├── tests/
-│   └── order-workflow.test.ts
 ├── POST.md
 ├── README.md
 ├── package.json
 └── tsconfig.json
 ```
 
-The workflow models a 12-state order saga in `workflows/order_workflow.asl.json`, written in Amazon States Language (ASL, the JSON format Step Functions uses to define workflows):
+The workflow models a 12-state order saga in `src/order_workflow.asl.json`, written in Amazon States Language (ASL, the JSON format Step Functions uses to define workflows):
 
 ![12-state Order Saga workflow diagram in Excalidraw style](https://raw.githubusercontent.com/oieduardorabelo/aws-emulator-stepfunctions-xstate-testing/main/assets/order-saga-workflow.png)
 
@@ -71,7 +74,7 @@ RecordOrder (DynamoDB PutItem, attribute_not_exists conditional check)
               └── MarkConfirmed -> OrderSucceeded
 ```
 
-Two states (`AuthorizePayment` and `ReserveInventory`) use `.waitForTaskToken`. That suffix tells Step Functions to send an SQS message carrying a unique `taskToken` and pause the execution until an external worker (here, `src/runner.ts`) replies with `SendTaskSuccess` or `SendTaskFailure`.
+Two states (`AuthorizePayment` and `ReserveInventory`) use `.waitForTaskToken`. That suffix tells Step Functions to send an SQS message carrying a unique `taskToken` and pause the execution until an external worker (here simulated by `tests/helpers/runner.ts`) replies with `SendTaskSuccess` or `SendTaskFailure`.
 
 ## The four scenarios we test
 
@@ -84,7 +87,7 @@ Two states (`AuthorizePayment` and `ReserveInventory`) use `.waitForTaskToken`. 
 | 3. Inventory unavailable | Payment `SUCCEED`, Inventory `UNAVAILABLE` | `FAILED` (`InventoryUnavailable`) | `REFUNDED` | `1` |
 | 4. Duplicate order | Pre-seed `orderId` in DynamoDB (`EXISTING`) | `FAILED` (`DuplicateOrder`) | `EXISTING` | `0` |
 
-Those four runs cover every state in `workflows/order_workflow.asl.json`.
+Those four runs cover every state in `src/order_workflow.asl.json`.
 
 ## Step 1: Auto-start AWS Emulator and provision the workflow
 
@@ -103,7 +106,7 @@ ENV HOME=/home/emulator EMULATOR_BIND_ADDRESS=0.0.0.0
 ENTRYPOINT ["aws-emulator"]
 ```
 
-You do not have to build the image or export credentials by hand. `createEmulatorClients()` in `src/emulator.ts` does it for you:
+You do not have to build the image or export credentials by hand. `createEmulatorClients()` in `tests/helpers/emulator.ts` does it for you:
 
 1. Checks `https://127.0.0.1:9297/__admin/health` using `~/.aws/emulator/9297/ca.pem`.
 2. If the emulator is not running yet, detects `process.arch` (`aarch64` vs `x86_64`), builds `aws-emulator:latest` if missing, mounts `~/.aws/emulator` into the container, starts it on `127.0.0.1:9297` with `--telemetry off`, and waits for `/__admin/health`. On startup, the container generates its own self-signed `ca.pem` and `emulator_credentials` inside that mounted folder.
@@ -111,11 +114,11 @@ You do not have to build the image or export credentials by hand. `createEmulato
 
 The `disableHostPrefix: true` flag prevents AWS SDK v3 from prepending prefixes to `127.0.0.1` on Step Functions operations like `StartSyncExecution` (which would otherwise look up `sync-127.0.0.1` and fail to resolve).
 
-Next, `provisionOrderWorkflow()` in `src/emulator.ts` creates an isolated DynamoDB table (waiting until it reaches `ACTIVE`), three SQS queues (`payment`, `inventory`, `refund`), an IAM execution role scoped to those table and queue ARNs, and the `STANDARD` state machine from `workflows/order_workflow.asl.json`.
+Next, `provisionOrderWorkflow()` in `tests/helpers/emulator.ts` creates an isolated DynamoDB table (waiting until it reaches `ACTIVE`), three SQS queues (`payment`, `inventory`, `refund`), an IAM execution role scoped to those table and queue ARNs, and the `STANDARD` state machine from `src/order_workflow.asl.json`.
 
 ## Step 2: Drive the workflow from TypeScript
 
-In `src/runner.ts`, `runOrderWorkflow()` walks through five steps for each test:
+In `tests/helpers/runner.ts`, `runOrderWorkflow()` walks through five steps for each test:
 
 1. If `orderExists` is `true`, pre-seed DynamoDB with `status = "EXISTING"`.
 2. Call `StartExecution` on AWS Emulator.
@@ -172,7 +175,7 @@ In `src/order-machine.ts`, `orderWorkflowMachine` mirrors the 12 ASL states, wit
 }
 ```
 
-`verifyTraceWithXState()` converts each `(from -> to)` state pair from `GetExecutionHistory` into an event via `inferEvent()` and steps through `transition(orderWorkflowMachine, snapshot, event)` purely in memory.
+`verifyTraceWithXState()` in `tests/helpers/trace-verifier.ts` converts each `(from -> to)` state pair from `GetExecutionHistory` into an event via `inferEvent()` and steps through `transition(orderWorkflowMachine, snapshot, event)` purely in memory.
 
 Watch out for one XState behaviour when using `transition()` as a verifier: by default, XState ignores events blocked by a guard and returns the exact same snapshot reference (`Object.is(next, snapshot) === true`).
 
@@ -219,7 +222,7 @@ The first run takes longer while Docker downloads the AL2023 RPM and builds `aws
 
 ## The sharp edges
 
-**Wait for DynamoDB `ACTIVE` after `CreateTable`:** AWS Emulator returns `TableStatus: "CREATING"` right after `CreateTableCommand` and rejects immediate `PutItem` or `GetItem` calls with `ResourceNotFoundException` until the table turns `ACTIVE`. Calling `waitUntilTableExists(...)` in `src/emulator.ts` avoids that race.
+**Wait for DynamoDB `ACTIVE` after `CreateTable`:** AWS Emulator returns `TableStatus: "CREATING"` right after `CreateTableCommand` and rejects immediate `PutItem` or `GetItem` calls with `ResourceNotFoundException` until the table turns `ACTIVE`. Calling `waitUntilTableExists(...)` in `tests/helpers/emulator.ts` avoids that race.
 
 **Everything lives in memory:** Stopping the AWS Emulator container wipes IAM roles, DynamoDB tables, SQS queues, and Step Functions executions, and rotates `ca.pem` and `emulator_credentials` on the next start. That is great for clean CI runs, not for persistent state.
 
@@ -231,7 +234,7 @@ The first run takes longer while Docker downloads the AL2023 RPM and builds `aws
 
 **Set `ResultPath` explicitly on DynamoDB and SQS tasks:** Omitting `ResultPath` replaces the state input payload (`$`) with the AWS API response and drops `$.orderId` and `$.amount` for downstream states.
 
-**Do not treat AWS Emulator as an IAM security test:** `src/emulator.ts` attaches a scoped execution role for API parity, but AWS documents that AWS Emulator should not be used to test security boundaries. Test least-privilege IAM policies against real AWS.
+**Do not treat AWS Emulator as an IAM security test:** `tests/helpers/emulator.ts` attaches a scoped execution role for API parity, but AWS documents that AWS Emulator should not be used to test security boundaries. Test least-privilege IAM policies against real AWS.
 
 ## Trade-offs
 
@@ -245,8 +248,8 @@ The first run takes longer while Docker downloads the AL2023 RPM and builds `aws
 
 - First run builds the Docker image and downloads the Amazon Linux 2023 RPM.
 - Unimplemented AWS operations return `501 Not Implemented`, so check support before leaning on newer APIs.
-- State names in `orderWorkflowMachine` and `order_workflow.asl.json` must stay aligned; renaming one breaks trace verification.
-- `src/runner.ts` assumes sequential runs per provisioned workflow so SQS `ReceiveMessage` polling does not hide another execution's callbacks.
+- State names in `orderWorkflowMachine` and `src/order_workflow.asl.json` must stay aligned; renaming one breaks trace verification.
+- `tests/helpers/runner.ts` assumes sequential runs per provisioned workflow so SQS `ReceiveMessage` polling does not hide another execution's callbacks.
 
 ## What I tested, and what I did not
 

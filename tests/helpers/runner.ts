@@ -8,12 +8,9 @@ import {
   StartExecutionCommand,
 } from "@aws-sdk/client-sfn";
 import { DeleteMessageCommand, ReceiveMessageCommand } from "@aws-sdk/client-sqs";
+import type { WorkflowState } from "../../src/order-machine.ts";
 import type { EmulatorClients, ProvisionedWorkflow } from "./emulator.ts";
-import {
-  type WorkflowState,
-  extractStatesFromHistory,
-  verifyTraceWithXState,
-} from "./order-machine.ts";
+import { extractStatesFromHistory, verifyTraceWithXState } from "./trace-verifier.ts";
 
 export interface RunOrderInput {
   readonly clients: EmulatorClients;
@@ -78,7 +75,6 @@ export async function runOrderWorkflow(input: RunOrderInput): Promise<RunOrderRe
   const orderExists = input.orderExists ?? false;
   const orderId = `ord-${crypto.randomUUID().slice(0, 10)}`;
 
-  // 1. Pre-seed DynamoDB when testing duplicate-order idempotency.
   if (orderExists) {
     await clients.dynamodb.send(
       new PutItemCommand({
@@ -92,7 +88,6 @@ export async function runOrderWorkflow(input: RunOrderInput): Promise<RunOrderRe
     );
   }
 
-  // 2. Start the Step Functions execution in AWS Emulator.
   const start = await clients.sfn.send(
     new StartExecutionCommand({
       stateMachineArn: workflow.stateMachineArn,
@@ -104,7 +99,6 @@ export async function runOrderWorkflow(input: RunOrderInput): Promise<RunOrderRe
     throw new Error("StartExecution returned no executionArn");
   }
 
-  // 3. Drive .waitForTaskToken callbacks over SQS until execution reaches a terminal status.
   const deadline = Date.now() + 15_000;
   let status = "RUNNING";
   let error: string | undefined;
@@ -146,7 +140,6 @@ export async function runOrderWorkflow(input: RunOrderInput): Promise<RunOrderRe
     throw new Error(`Execution ${start.executionArn} did not finish within 15s`);
   }
 
-  // 4. Paginate GetExecutionHistory and verify the trace against XState & invariants.
   const events: HistoryEvent[] = [];
   let nextToken: string | undefined;
   do {
@@ -163,14 +156,12 @@ export async function runOrderWorkflow(input: RunOrderInput): Promise<RunOrderRe
 
   const states = extractStatesFromHistory(events);
   const expectedCtx = verifyTraceWithXState({ states, orderExists });
-
   if (expectedCtx.failureError !== (error ?? "NONE")) {
     throw new Error(
       `Execution error "${error ?? "NONE"}" did not match XState model "${expectedCtx.failureError}"`,
     );
   }
 
-  // 5. Read the final DynamoDB order row and SQS refund queue.
   const itemResp = await clients.dynamodb.send(
     new GetItemCommand({ TableName: workflow.tableName, Key: { orderId: { S: orderId } } }),
   );

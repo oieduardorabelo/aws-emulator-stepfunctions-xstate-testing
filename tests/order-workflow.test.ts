@@ -4,9 +4,9 @@ import {
   type ProvisionedWorkflow,
   createEmulatorClients,
   provisionOrderWorkflow,
-} from "../src/emulator.ts";
-import { verifyTraceWithXState } from "../src/order-machine.ts";
-import { runOrderWorkflow } from "../src/runner.ts";
+} from "./helpers/emulator.ts";
+import { runOrderWorkflow } from "./helpers/runner.ts";
+import { verifyTraceWithXState } from "./helpers/trace-verifier.ts";
 
 describe("Order Step Functions workflow on AWS Emulator", () => {
   let clients: EmulatorClients;
