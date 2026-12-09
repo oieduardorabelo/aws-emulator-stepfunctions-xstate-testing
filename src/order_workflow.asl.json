@@ -193,13 +193,14 @@
     },
     "RefundPayment": {
       "Type": "Task",
-      "Resource": "arn:aws:states:::sqs:sendMessage",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
       "Parameters": {
         "QueueUrl": "${REFUND_QUEUE_URL}",
         "MessageBody": {
           "step": "RefundPayment",
           "orderId.$": "$.orderId",
-          "amount.$": "$.amount"
+          "amount.$": "$.amount",
+          "taskToken.$": "$$.Task.Token"
         }
       },
       "ResultPath": "$.refundResult",

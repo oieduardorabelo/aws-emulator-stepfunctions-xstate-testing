@@ -33,7 +33,8 @@ Here is how the repository separates production workflow code (`src/`) from read
 |---|---|---|
 | `src/order_workflow.asl.json` | Workflow source | Single 14-state Step Functions ASL definition |
 | `src/domain/order-contract.ts` | Domain contract | Shared order statuses, error codes, and amount validation rule |
-| `src/handlers/validate-order.ts` | Lambda source | External TypeScript handler importing `order-contract.ts` |
+| `src/handlers/validate-order.ts` | Lambda source | Synchronous validation handler importing `order-contract.ts` |
+| `src/handlers/process-refund.ts` | SQS Lambda source | SQS Event Source Mapping worker with `ReportBatchItemFailures`, DynamoDB `UpdateItem`, and `SendTaskSuccess` |
 | `tests/helpers/model-checker.ts` | Proof building block | Compiles ASL into XState v5, `@xstate/graph` explorer, weak-fair termination, trace verifier, and attestation |
 | `tests/helpers/emulator.ts` | Setup building block | Starts AWS Emulator, bundles the Lambda zip, and provisions AWS resources |
 | `tests/helpers/step-functions.ts` | Runner building block | Seeds DynamoDB, drives `StartExecution` and SQS callbacks, and reads side effects |
@@ -52,6 +53,7 @@ aws-emulator-stepfunctions-xstate-testing/
 │   ├── domain/
 │   │   └── order-contract.ts
 │   ├── handlers/
+│   │   ├── process-refund.ts
 │   │   └── validate-order.ts
 │   └── order_workflow.asl.json
 ├── tests/
@@ -96,7 +98,50 @@ export async function handler(event: ValidateOrderEvent): Promise<ValidateOrderR
 }
 ```
 
-Two downstream states (`AuthorizePayment` and `ReserveInventory`) use `.waitForTaskToken`. That suffix tells Step Functions to send an SQS message carrying a `taskToken` and pause the execution until an external worker (here `tests/helpers/step-functions.ts`) replies with `SendTaskSuccess` or `SendTaskFailure`.
+Two downstream states (`AuthorizePayment` and `ReserveInventory`) pause via `.waitForTaskToken` for test-driven payment/inventory workers. On `InventoryUnavailable`, `RefundPayment` sends an SQS task token to our **real SQS Event Source Mapping Lambda** in `src/handlers/process-refund.ts`. That worker parses each SQS batch record, writes `refundId` and `refundedAmount` to DynamoDB (`attribute_exists(orderId)`), calls `SendTaskSuccess` back to Step Functions, and returns `batchItemFailures` for any poisoned message:
+
+```ts
+export async function handler(event: SqsEvent): Promise<SqsBatchResponse> {
+  const tableName = process.env["ORDERS_TABLE_NAME"];
+  if (!tableName) {
+    throw new Error("Missing ORDERS_TABLE_NAME environment variable");
+  }
+
+  const batchItemFailures: SqsBatchItemFailure[] = [];
+
+  for (const record of event.Records) {
+    try {
+      const payload = parseRefundQueueMessage(record.body);
+      const refundId = `refund-${payload.orderId}`;
+
+      await dynamoDb.send(
+        new UpdateItemCommand({
+          TableName: tableName,
+          Key: { orderId: { S: payload.orderId } },
+          UpdateExpression: "SET refundId = :refundId, refundedAmount = :amount",
+          ConditionExpression: "attribute_exists(orderId)",
+          ExpressionAttributeValues: {
+            ":refundId": { S: refundId },
+            ":amount": { N: String(payload.amount) },
+          },
+        }),
+      );
+
+      await stepFunctions.send(
+        new SendTaskSuccessCommand({
+          taskToken: payload.taskToken,
+          output: JSON.stringify({ refunded: true, refundId }),
+        }),
+      );
+    } catch (error) {
+      console.error("Refund worker failed record", { messageId: record.messageId, error: String(error) });
+      batchItemFailures.push({ itemIdentifier: record.messageId });
+    }
+  }
+
+  return { batchItemFailures };
+}
+```
 
 ## Step 1: Compile ASL to XState and prove safety + weak-fair termination
 
@@ -157,7 +202,7 @@ You do not have to build the image or export credentials by hand. `createEmulato
 
 The `disableHostPrefix: true` flag stops AWS SDK v3 from prepending prefixes to `127.0.0.1` on Step Functions operations like `StartSyncExecution` (which would otherwise look up `sync-127.0.0.1` and fail to resolve).
 
-Next, `provisionOrderWorkflow()` in `tests/helpers/emulator.ts` bundles `src/handlers/validate-order.ts` with `Bun.build` (`target: "node"`), zips it with `fflate`, deploys it as a `nodejs22.x` Lambda (waiting for `Active` via `waitUntilFunctionActiveV2`), creates a DynamoDB table (waiting for `ACTIVE`), creates three SQS queues (`payment`, `inventory`, `refund`), attaches a scoped IAM execution role, and creates the `STANDARD` state machine from `src/order_workflow.asl.json`.
+Next, `provisionOrderWorkflow()` in `tests/helpers/emulator.ts` bundles both Lambda handlers (`src/handlers/validate-order.ts` and `src/handlers/process-refund.ts`) with `Bun.build` (`target: "node"`, `external: ["@aws-sdk/*"]`), zips them with `fflate`, deploys both `nodejs22.x` functions (waiting for `Active` via `waitUntilFunctionActiveV2`), creates the DynamoDB table (waiting for `ACTIVE`), creates three SQS queues (`payment`, `inventory`, `refund`), attaches an SQS Event Source Mapping (`ReportBatchItemFailures`) onto `process-refund` (waiting until `Enabled`), wires scoped IAM roles, and creates the `STANDARD` state machine from `src/order_workflow.asl.json`.
 
 ## Step 3: Execute every path and verify traces as building blocks
 
@@ -178,7 +223,7 @@ const verifiedState = verifyExecutionTrace({
 const sideEffects = await readOrderSideEffects(clients, workflow, orderId);
 ```
 
-`verifyExecutionTrace()` replays every `StateEntered` event from `GetExecutionHistory` through XState's `initialTransition()` and `transition()` functions (rejecting self-loops with `Object.is(next, snapshot)`), checking invariants at every step and requiring a `done` terminal state. Two negative tests prove that `verifyExecutionTrace()` throws on illegal transitions (like skipping `RefundPayment`) and on incomplete non-terminal traces.
+`verifyExecutionTrace()` replays every `StateEntered` event from `GetExecutionHistory` through XState's `initialTransition()` and `transition()` functions (rejecting self-loops with `Object.is(next, snapshot)`), checking invariants at every step and requiring a `done` terminal state. Additional checks prove `verifyExecutionTrace()` rejects illegal transitions and incomplete traces, and invoke `process-refund` with malformed SQS records to verify `batchItemFailures`.
 
 Finally, `buildCoverageAttestation()` checks that **100% of the 14 ASL states** and **100% of the 6 model paths** were executed and verified, writing `.cache/verification-attestation.json` with a SHA-256 digest of `src/order_workflow.asl.json`.
 
@@ -196,25 +241,26 @@ This runs `bun install`, `tsc --noEmit`, proves invariants and weak-fair termina
 $ bun install && bun run typecheck && bun test --timeout 120000
 bun install v1.4.5 (a7733435c)
 
-Checked 42 installs across 43 packages (no changes) [6.00ms]
+Checked 42 installs across 43 packages (no changes) [4.00ms]
 $ tsc --noEmit
 bun test v1.4.5 (a7733435c)
 
 tests/order-workflow.test.ts:
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 1: Model checker proves invariants and weak-fair termination [0.07ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=0_pay=NONE_inv=NONE [568.63ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=DECLINE_inv=NONE [583.92ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=SUCCEED [586.16ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=UNAVAILABLE [586.48ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=0_pay=NONE_inv=NONE [564.84ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=100_pay=NONE_inv=NONE [554.54ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects illegal trace skipping RefundPayment [1.20ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects incomplete non-terminal trace [0.54ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 1: Model checker proves invariants and weak-fair termination [0.12ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=0_pay=NONE_inv=NONE [582.13ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=DECLINE_inv=NONE [557.29ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=SUCCEED [584.19ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=UNAVAILABLE [578.86ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=0_pay=NONE_inv=NONE [565.70ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=100_pay=NONE_inv=NONE [557.90ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects illegal trace skipping RefundPayment [0.91ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects incomplete non-terminal trace [0.34ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Refund SQS worker reports partial batch failures without crashing valid handlers [8.15ms]
 
 === Verification Attestation ===
 {
-  "generatedAt": "2026-12-09T06:39:42.676Z",
-  "aslSha256": "8c7dbc69c4c87179be2340cdaabb8145e89326a062664c12414f88bf800dc59f",
+  "generatedAt": "2026-12-09T06:58:10.175Z",
+  "aslSha256": "57bfb2f8666037b4e0939c94bd1e4e6d3a463862aca66397c4ff29f09a152a60",
   "modelCheck": {
     "distinctStates": 19,
     "invariantsChecked": [
@@ -253,15 +299,19 @@ tests/order-workflow.test.ts:
     "pathCoveragePercent": 100
   }
 }
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 4: Attests 100% ASL state and path coverage [2.10ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 4: Attests 100% ASL state and path coverage [1.30ms]
 
- 10 pass
+ 11 pass
  0 fail
- 44 expect() calls
-Ran 10 tests across 1 file. [6.62s]
+ 51 expect() calls
+Ran 11 tests across 1 file. [8.71s]
 ```
 
 ## The sharp edges
+
+**Mark `@aws-sdk/*` external when bundling `nodejs22.x` Lambdas for AWS Emulator:** Bundling `@aws-sdk/client-dynamodb` directly into your handler zip caused `TypeError: object is not extensible` inside AWS Emulator's Lambda runtime. Passing `external: ["@aws-sdk/*"]` to `Bun.build` uses the built-in `NODE_PATH` SDKs inside `/opt/nodejs/node22/node_modules`, and AWS Emulator routes `DynamoDBClient` and `SFNClient` back to the emulator automatically.
+
+**Wait for SQS Event Source Mapping `Enabled` before starting executions:** `CreateEventSourceMapping` returns in state `Creating`. Polling `GetEventSourceMappingCommand` until `State === "Enabled"` prevents `.waitForTaskToken` SQS callbacks from waiting in the queue before the Lambda poller starts.
 
 **Wait for DynamoDB `ACTIVE` and Lambda `Active` after creation:** AWS Emulator starts new DynamoDB tables in `CREATING` and new Lambda functions in `Pending`. Immediate calls fail with `ResourceNotFoundException` or `ResourceConflictException` until you call `waitUntilTableExists(...)` and `waitUntilFunctionActiveV2(...)` (also note AWS Emulator runs Python and Node.js Lambda runtimes, not custom `provided.al2023` runtimes).
 

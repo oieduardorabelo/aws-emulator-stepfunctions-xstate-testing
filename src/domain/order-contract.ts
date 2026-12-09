@@ -40,6 +40,30 @@ export interface ValidateOrderResult {
   readonly orderId: string;
 }
 
+export interface RefundQueueMessage {
+  readonly step: "RefundPayment";
+  readonly orderId: string;
+  readonly amount: number;
+  readonly taskToken: string;
+}
+
+export interface SqsRecord {
+  readonly messageId: string;
+  readonly body: string;
+}
+
+export interface SqsEvent {
+  readonly Records: readonly SqsRecord[];
+}
+
+export interface SqsBatchItemFailure {
+  readonly itemIdentifier: string;
+}
+
+export interface SqsBatchResponse {
+  readonly batchItemFailures: readonly SqsBatchItemFailure[];
+}
+
 export class InvalidOrderError extends Error {
   public constructor(message: string) {
     super(message);
@@ -55,4 +79,25 @@ export function assertValidOrderEvent(event: ValidateOrderEvent): void {
   if (!event.orderId || !isValidOrderAmount(event.amount)) {
     throw new InvalidOrderError("Order amount must be greater than zero.");
   }
+}
+
+export function parseRefundQueueMessage(rawBody: string): RefundQueueMessage {
+  const parsed = JSON.parse(rawBody) as Partial<RefundQueueMessage>;
+  if (
+    parsed.step !== "RefundPayment" ||
+    typeof parsed.orderId !== "string" ||
+    parsed.orderId.length === 0 ||
+    typeof parsed.amount !== "number" ||
+    !isValidOrderAmount(parsed.amount) ||
+    typeof parsed.taskToken !== "string" ||
+    parsed.taskToken.length === 0
+  ) {
+    throw new InvalidOrderError("Malformed refund queue message payload.");
+  }
+  return {
+    step: parsed.step,
+    orderId: parsed.orderId,
+    amount: parsed.amount,
+    taskToken: parsed.taskToken,
+  };
 }

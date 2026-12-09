@@ -9,7 +9,7 @@ See [`POST.md`](POST.md) for the full walkthrough.
 ## How the 4 building blocks work
 
 1. **Compile ASL to XState and prove liveness (`tests/helpers/model-checker.ts`):** Compiles `src/order_workflow.asl.json` directly into an XState v5 machine (`StartAt`, `Next`, `Catch`), attaches domain task contracts (`TASK_ORACLE`) from `src/domain/order-contract.ts`, uses `@xstate/graph` (`getAdjacencyMap` + `getSimplePaths`) across `19` distinct reachable states, checks 5 safety invariants + weak-fair termination (`<>Terminal`), and extracts all `6` terminal paths.
-2. **Drive AWS Emulator (`tests/helpers/emulator.ts`, `tests/helpers/step-functions.ts`):** Starts `aws-emulator` in Docker, bundles `src/handlers/validate-order.ts` into a `nodejs22.x` Lambda, provisions DynamoDB and SQS, and runs every path end-to-end.
+2. **Drive AWS Emulator (`tests/helpers/emulator.ts`, `tests/helpers/step-functions.ts`):** Starts `aws-emulator` in Docker, bundles `src/handlers/validate-order.ts` and `src/handlers/process-refund.ts` (SQS Event Source Mapping with `ReportBatchItemFailures`) into `nodejs22.x` Lambdas, provisions DynamoDB and SQS, and runs every path end-to-end.
 3. **Replay `GetExecutionHistory` (`tests/helpers/model-checker.ts`):** Feeds the real Step Functions `StateEntered` events into XState's pure `transition()` function, asserting legal state transitions, safety invariants, and terminal completion.
 4. **Emit coverage attestation (`.cache/verification-attestation.json`):** Asserts `100%` ASL state coverage (`14/14` states) and `100%` path coverage (`6/6` paths) with weak-fair termination and a SHA-256 digest of `src/order_workflow.asl.json`.
 
@@ -23,6 +23,7 @@ See [`POST.md`](POST.md) for the full walkthrough.
 │   ├── domain/
 │   │   └── order-contract.ts       # Order statuses, workflow errors & validation contract
 │   ├── handlers/
+│   │   ├── process-refund.ts       # SQS ESM Lambda worker (DynamoDB update + SendTaskSuccess)
 │   │   └── validate-order.ts       # External TypeScript Lambda handler
 │   └── order_workflow.asl.json     # Single 14-state Step Functions ASL definition
 ├── tests/

@@ -1,4 +1,6 @@
+import { InvokeCommand } from "@aws-sdk/client-lambda";
 import { beforeAll, describe, expect, test } from "bun:test";
+import type { SqsBatchResponse, SqsEvent } from "../src/domain/order-contract.ts";
 import {
   type EmulatorClients,
   type ProvisionedWorkflow,
@@ -59,7 +61,8 @@ describe("Exhaustive Step Functions verification on AWS Emulator", () => {
       expect(states).toEqual(scenario.expectedStates);
       expect(verifiedState.failureError).toBe(scenario.expectedError);
       expect(sideEffects.ledger ?? "NONE").toBe(scenario.expectedLedger);
-      expect(sideEffects.refundCount).toBe(scenario.expectedRefundSent ? 1 : 0);
+      expect(sideEffects.refundId).toBe(scenario.expectedRefundSent ? `refund-${orderId}` : undefined);
+      expect(sideEffects.refundedAmount).toBe(scenario.expectedRefundSent ? String(scenario.amount) : undefined);
 
       for (const s of states) coveredStates.add(s);
       executedPaths += 1;
@@ -85,6 +88,29 @@ describe("Exhaustive Step Functions verification on AWS Emulator", () => {
         states: ["ValidateOrder", "RecordOrder", "AuthorizePayment"],
       }),
     ).toThrow(/Expected trace to reach a terminal state/);
+  });
+
+  test("Step 3: Refund SQS worker reports partial batch failures without crashing valid handlers", async () => {
+    const sqsBatch: SqsEvent = {
+      Records: [
+        { messageId: "msg-bad-json", body: "{not-json" },
+        {
+          messageId: "msg-invalid-amount",
+          body: JSON.stringify({ step: "RefundPayment", orderId: "ord-0", amount: 0, taskToken: "tok-0" }),
+        },
+      ],
+    };
+    const resp = await clients.lambda.send(
+      new InvokeCommand({
+        FunctionName: workflow.processRefundFnName,
+        Payload: Buffer.from(JSON.stringify(sqsBatch)),
+      }),
+    );
+    const parsed = JSON.parse(Buffer.from(resp.Payload!).toString("utf-8")) as SqsBatchResponse;
+    expect(parsed.batchItemFailures).toEqual([
+      { itemIdentifier: "msg-bad-json" },
+      { itemIdentifier: "msg-invalid-amount" },
+    ]);
   });
 
   // Step 4: Attest 100% ASL state coverage and 100% path coverage.

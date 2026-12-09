@@ -5,7 +5,9 @@ import { join, resolve } from "node:path";
 import { CreateTableCommand, DynamoDBClient, waitUntilTableExists } from "@aws-sdk/client-dynamodb";
 import { CreateRoleCommand, IAMClient, PutRolePolicyCommand } from "@aws-sdk/client-iam";
 import {
+  CreateEventSourceMappingCommand,
   CreateFunctionCommand,
+  GetEventSourceMappingCommand,
   LambdaClient,
   waitUntilFunctionActiveV2,
 } from "@aws-sdk/client-lambda";
@@ -18,6 +20,7 @@ const ROOT_DIR = resolve(import.meta.dir, "../..");
 const DOCKER_DIR = join(ROOT_DIR, "docker");
 const ASL_PATH = join(ROOT_DIR, "src", "order_workflow.asl.json");
 const VALIDATE_HANDLER_PATH = join(ROOT_DIR, "src", "handlers", "validate-order.ts");
+const REFUND_HANDLER_PATH = join(ROOT_DIR, "src", "handlers", "process-refund.ts");
 
 const PORT = Number.parseInt(process.env["AWS_EMULATOR_PORT"] ?? "9297", 10);
 const ENDPOINT = `https://127.0.0.1:${PORT}`;
@@ -40,6 +43,7 @@ export interface ProvisionedWorkflow {
   readonly paymentQueueUrl: string;
   readonly inventoryQueueUrl: string;
   readonly refundQueueUrl: string;
+  readonly processRefundFnName: string;
   readonly stateMachineArn: string;
 }
 
@@ -149,43 +153,55 @@ async function createServiceRole(iam: IAMClient, roleName: string, servicePrinci
   return resp.Role.Arn;
 }
 
+async function bundleLambdaZip(entrypoint: string): Promise<Uint8Array> {
+  const bundle = await Bun.build({
+    entrypoints: [entrypoint],
+    target: "node",
+    format: "esm",
+    external: ["@aws-sdk/*"],
+  });
+  const jsBytes = new TextEncoder().encode(await bundle.outputs[0]!.text());
+  return zipSync({ "index.mjs": jsBytes });
+}
+
+async function waitForEventSourceEnabled(lambda: LambdaClient, uuid: string): Promise<void> {
+  for (let i = 0; i < 30; i++) {
+    const mapping = await lambda.send(new GetEventSourceMappingCommand({ UUID: uuid }));
+    if (mapping.State === "Enabled") return;
+    await Bun.sleep(400);
+  }
+  throw new Error(`Timed out waiting for event source mapping ${uuid} to become Enabled`);
+}
+
 export async function provisionOrderWorkflow(clients: EmulatorClients): Promise<ProvisionedWorkflow> {
   const runId = crypto.randomUUID().slice(0, 8);
   const tableName = `orders-${runId}`;
   const sfnRoleName = `sfn-order-role-${runId}`;
-  const fnName = `validate-order-${runId}`;
+  const refundWorkerRoleName = `lambda-refund-role-${runId}`;
+  const validateFnName = `validate-order-${runId}`;
+  const refundFnName = `process-refund-${runId}`;
 
-  const bundle = await Bun.build({ entrypoints: [VALIDATE_HANDLER_PATH], target: "node", format: "esm" });
-  const jsBytes = new TextEncoder().encode(await bundle.outputs[0]!.text());
-  const zipBytes = zipSync({ "index.mjs": jsBytes });
-
-  const [tableResp, payQ, invQ, refQ, lambdaRoleArn, sfnRoleArn] = await Promise.all([
-    clients.dynamodb.send(
-      new CreateTableCommand({
-        TableName: tableName,
-        AttributeDefinitions: [{ AttributeName: "orderId", AttributeType: "S" }],
-        KeySchema: [{ AttributeName: "orderId", KeyType: "HASH" }],
-        BillingMode: "PAY_PER_REQUEST",
-      }),
-    ),
-    clients.sqs.send(new CreateQueueCommand({ QueueName: `payment-${runId}` })),
-    clients.sqs.send(new CreateQueueCommand({ QueueName: `inventory-${runId}` })),
-    clients.sqs.send(new CreateQueueCommand({ QueueName: `refund-${runId}` })),
-    createServiceRole(clients.iam, `lambda-validate-role-${runId}`, "lambda.amazonaws.com"),
-    createServiceRole(clients.iam, sfnRoleName, "states.amazonaws.com"),
-  ]);
+  const [validateZip, refundZip, tableResp, payQ, invQ, refQ, lambdaRoleArn, refundRoleArn, sfnRoleArn] =
+    await Promise.all([
+      bundleLambdaZip(VALIDATE_HANDLER_PATH),
+      bundleLambdaZip(REFUND_HANDLER_PATH),
+      clients.dynamodb.send(
+        new CreateTableCommand({
+          TableName: tableName,
+          AttributeDefinitions: [{ AttributeName: "orderId", AttributeType: "S" }],
+          KeySchema: [{ AttributeName: "orderId", KeyType: "HASH" }],
+          BillingMode: "PAY_PER_REQUEST",
+        }),
+      ),
+      clients.sqs.send(new CreateQueueCommand({ QueueName: `payment-${runId}` })),
+      clients.sqs.send(new CreateQueueCommand({ QueueName: `inventory-${runId}` })),
+      clients.sqs.send(new CreateQueueCommand({ QueueName: `refund-${runId}` })),
+      createServiceRole(clients.iam, `lambda-validate-role-${runId}`, "lambda.amazonaws.com"),
+      createServiceRole(clients.iam, refundWorkerRoleName, "lambda.amazonaws.com"),
+      createServiceRole(clients.iam, sfnRoleName, "states.amazonaws.com"),
+    ]);
 
   await waitUntilTableExists({ client: clients.dynamodb, maxWaitTime: 30 }, { TableName: tableName });
-  const fnResp = await clients.lambda.send(
-    new CreateFunctionCommand({
-      FunctionName: fnName,
-      Runtime: "nodejs22.x",
-      Role: lambdaRoleArn,
-      Handler: "index.handler",
-      Code: { ZipFile: zipBytes },
-    }),
-  );
-  await waitUntilFunctionActiveV2({ client: clients.lambda, maxWaitTime: 30 }, { FunctionName: fnName });
 
   const queueUrls = [payQ.QueueUrl!, invQ.QueueUrl!, refQ.QueueUrl!];
   const queueArns = await Promise.all(
@@ -194,6 +210,64 @@ export async function provisionOrderWorkflow(clients: EmulatorClients): Promise<
       return a.Attributes!["QueueArn"]!;
     }),
   );
+  const refundQueueArn = queueArns[2]!;
+  const tableArn = tableResp.TableDescription!.TableArn!;
+
+  await clients.iam.send(
+    new PutRolePolicyCommand({
+      RoleName: refundWorkerRoleName,
+      PolicyName: "RefundWorkerPermissions",
+      PolicyDocument: JSON.stringify({
+        Version: "2012-10-17",
+        Statement: [
+          {
+            Effect: "Allow",
+            Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
+            Resource: refundQueueArn,
+          },
+          { Effect: "Allow", Action: ["dynamodb:UpdateItem"], Resource: tableArn },
+          { Effect: "Allow", Action: ["states:SendTaskSuccess", "states:SendTaskFailure"], Resource: "*" },
+        ],
+      }),
+    }),
+  );
+
+  const [validateFnResp] = await Promise.all([
+    clients.lambda.send(
+      new CreateFunctionCommand({
+        FunctionName: validateFnName,
+        Runtime: "nodejs22.x",
+        Role: lambdaRoleArn,
+        Handler: "index.handler",
+        Code: { ZipFile: validateZip },
+      }),
+    ),
+    clients.lambda.send(
+      new CreateFunctionCommand({
+        FunctionName: refundFnName,
+        Runtime: "nodejs22.x",
+        Role: refundRoleArn,
+        Handler: "index.handler",
+        Code: { ZipFile: refundZip },
+        Environment: { Variables: { ORDERS_TABLE_NAME: tableName } },
+      }),
+    ),
+  ]);
+
+  await Promise.all([
+    waitUntilFunctionActiveV2({ client: clients.lambda, maxWaitTime: 30 }, { FunctionName: validateFnName }),
+    waitUntilFunctionActiveV2({ client: clients.lambda, maxWaitTime: 30 }, { FunctionName: refundFnName }),
+  ]);
+
+  const esm = await clients.lambda.send(
+    new CreateEventSourceMappingCommand({
+      FunctionName: refundFnName,
+      EventSourceArn: refundQueueArn,
+      BatchSize: 5,
+      FunctionResponseTypes: ["ReportBatchItemFailures"],
+    }),
+  );
+  await waitForEventSourceEnabled(clients.lambda, esm.UUID!);
 
   await clients.iam.send(
     new PutRolePolicyCommand({
@@ -202,8 +276,8 @@ export async function provisionOrderWorkflow(clients: EmulatorClients): Promise<
       PolicyDocument: JSON.stringify({
         Version: "2012-10-17",
         Statement: [
-          { Effect: "Allow", Action: ["lambda:InvokeFunction"], Resource: fnResp.FunctionArn! },
-          { Effect: "Allow", Action: ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource: tableResp.TableDescription!.TableArn! },
+          { Effect: "Allow", Action: ["lambda:InvokeFunction"], Resource: validateFnResp.FunctionArn! },
+          { Effect: "Allow", Action: ["dynamodb:PutItem", "dynamodb:UpdateItem"], Resource: tableArn },
           { Effect: "Allow", Action: ["sqs:SendMessage"], Resource: queueArns },
         ],
       }),
@@ -211,7 +285,7 @@ export async function provisionOrderWorkflow(clients: EmulatorClients): Promise<
   );
 
   const definition = readFileSync(ASL_PATH, "utf-8")
-    .replaceAll("${VALIDATE_ORDER_FN_ARN}", fnResp.FunctionArn!)
+    .replaceAll("${VALIDATE_ORDER_FN_ARN}", validateFnResp.FunctionArn!)
     .replaceAll("${ORDERS_TABLE_NAME}", tableName)
     .replaceAll("${PAYMENT_QUEUE_URL}", payQ.QueueUrl!)
     .replaceAll("${INVENTORY_QUEUE_URL}", invQ.QueueUrl!)
@@ -231,6 +305,7 @@ export async function provisionOrderWorkflow(clients: EmulatorClients): Promise<
     paymentQueueUrl: payQ.QueueUrl!,
     inventoryQueueUrl: invQ.QueueUrl!,
     refundQueueUrl: refQ.QueueUrl!,
+    processRefundFnName: refundFnName,
     stateMachineArn: sm.stateMachineArn!,
   };
 }

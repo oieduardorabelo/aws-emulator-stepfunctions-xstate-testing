@@ -143,22 +143,17 @@ export async function readOrderSideEffects(
   clients: EmulatorClients,
   workflow: ProvisionedWorkflow,
   orderId: string,
-): Promise<{ readonly ledger: string | undefined; readonly refundCount: number }> {
+): Promise<{
+  readonly ledger: string | undefined;
+  readonly refundId: string | undefined;
+  readonly refundedAmount: string | undefined;
+}> {
   const item = await clients.dynamodb.send(
     new GetItemCommand({ TableName: workflow.tableName, Key: { orderId: { S: orderId } } }),
   );
-  const refundMsgs = await clients.sqs.send(
-    new ReceiveMessageCommand({ QueueUrl: workflow.refundQueueUrl, MaxNumberOfMessages: 10, WaitTimeSeconds: 0 }),
-  );
-  const matching = (refundMsgs.Messages ?? []).filter(
-    (m) => m.Body && (JSON.parse(m.Body) as { orderId?: string }).orderId === orderId,
-  );
-  for (const m of matching) {
-    if (m.ReceiptHandle) {
-      await clients.sqs.send(
-        new DeleteMessageCommand({ QueueUrl: workflow.refundQueueUrl, ReceiptHandle: m.ReceiptHandle }),
-      );
-    }
-  }
-  return { ledger: item.Item?.["status"]?.S, refundCount: matching.length };
+  return {
+    ledger: item.Item?.["status"]?.S,
+    refundId: item.Item?.["refundId"]?.S,
+    refundedAmount: item.Item?.["refundedAmount"]?.N,
+  };
 }
