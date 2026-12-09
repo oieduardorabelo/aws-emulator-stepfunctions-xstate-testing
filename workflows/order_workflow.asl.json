@@ -1,0 +1,211 @@
+{
+  "Comment": "Order fulfillment saga tested with AWS Emulator and XState",
+  "StartAt": "RecordOrder",
+  "States": {
+    "RecordOrder": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:putItem",
+      "Parameters": {
+        "TableName": "${ORDERS_TABLE_NAME}",
+        "Item": {
+          "orderId": {
+            "S.$": "$.orderId"
+          },
+          "status": {
+            "S": "PENDING"
+          },
+          "amount": {
+            "N.$": "States.Format('{}', $.amount)"
+          }
+        },
+        "ConditionExpression": "attribute_not_exists(orderId)"
+      },
+      "ResultPath": "$.recordResult",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "DynamoDB.ConditionalCheckFailedException"
+          ],
+          "ResultPath": "$.error",
+          "Next": "RejectDuplicate"
+        }
+      ],
+      "Next": "AuthorizePayment"
+    },
+    "RejectDuplicate": {
+      "Type": "Fail",
+      "Error": "DuplicateOrder",
+      "Cause": "Order already exists in DynamoDB."
+    },
+    "AuthorizePayment": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Parameters": {
+        "QueueUrl": "${PAYMENT_QUEUE_URL}",
+        "MessageBody": {
+          "step": "AuthorizePayment",
+          "orderId.$": "$.orderId",
+          "amount.$": "$.amount",
+          "taskToken.$": "$$.Task.Token"
+        }
+      },
+      "ResultPath": "$.paymentResult",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "PaymentDeclined"
+          ],
+          "ResultPath": "$.error",
+          "Next": "MarkPaymentFailed"
+        }
+      ],
+      "Next": "MarkPaid"
+    },
+    "MarkPaid": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${ORDERS_TABLE_NAME}",
+        "Key": {
+          "orderId": {
+            "S.$": "$.orderId"
+          }
+        },
+        "UpdateExpression": "SET #s = :status",
+        "ConditionExpression": "attribute_exists(orderId)",
+        "ExpressionAttributeNames": {
+          "#s": "status"
+        },
+        "ExpressionAttributeValues": {
+          ":status": {
+            "S": "PAID"
+          }
+        }
+      },
+      "ResultPath": "$.ledgerUpdate",
+      "Next": "ReserveInventory"
+    },
+    "MarkPaymentFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${ORDERS_TABLE_NAME}",
+        "Key": {
+          "orderId": {
+            "S.$": "$.orderId"
+          }
+        },
+        "UpdateExpression": "SET #s = :status",
+        "ConditionExpression": "attribute_exists(orderId)",
+        "ExpressionAttributeNames": {
+          "#s": "status"
+        },
+        "ExpressionAttributeValues": {
+          ":status": {
+            "S": "FAILED"
+          }
+        }
+      },
+      "ResultPath": "$.ledgerUpdate",
+      "Next": "FailPayment"
+    },
+    "FailPayment": {
+      "Type": "Fail",
+      "Error": "PaymentDeclined",
+      "Cause": "Payment authorization failed."
+    },
+    "ReserveInventory": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage.waitForTaskToken",
+      "Parameters": {
+        "QueueUrl": "${INVENTORY_QUEUE_URL}",
+        "MessageBody": {
+          "step": "ReserveInventory",
+          "orderId.$": "$.orderId",
+          "taskToken.$": "$$.Task.Token"
+        }
+      },
+      "ResultPath": "$.inventoryResult",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "InventoryUnavailable"
+          ],
+          "ResultPath": "$.error",
+          "Next": "RefundPayment"
+        }
+      ],
+      "Next": "MarkConfirmed"
+    },
+    "MarkConfirmed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${ORDERS_TABLE_NAME}",
+        "Key": {
+          "orderId": {
+            "S.$": "$.orderId"
+          }
+        },
+        "UpdateExpression": "SET #s = :status",
+        "ConditionExpression": "attribute_exists(orderId)",
+        "ExpressionAttributeNames": {
+          "#s": "status"
+        },
+        "ExpressionAttributeValues": {
+          ":status": {
+            "S": "CONFIRMED"
+          }
+        }
+      },
+      "ResultPath": "$.ledgerUpdate",
+      "Next": "OrderSucceeded"
+    },
+    "OrderSucceeded": {
+      "Type": "Succeed"
+    },
+    "RefundPayment": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sqs:sendMessage",
+      "Parameters": {
+        "QueueUrl": "${REFUND_QUEUE_URL}",
+        "MessageBody": {
+          "step": "RefundPayment",
+          "orderId.$": "$.orderId",
+          "amount.$": "$.amount"
+        }
+      },
+      "ResultPath": "$.refundResult",
+      "Next": "MarkRefunded"
+    },
+    "MarkRefunded": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${ORDERS_TABLE_NAME}",
+        "Key": {
+          "orderId": {
+            "S.$": "$.orderId"
+          }
+        },
+        "UpdateExpression": "SET #s = :status",
+        "ConditionExpression": "attribute_exists(orderId)",
+        "ExpressionAttributeNames": {
+          "#s": "status"
+        },
+        "ExpressionAttributeValues": {
+          ":status": {
+            "S": "REFUNDED"
+          }
+        }
+      },
+      "ResultPath": "$.ledgerUpdate",
+      "Next": "FailInventory"
+    },
+    "FailInventory": {
+      "Type": "Fail",
+      "Error": "InventoryUnavailable",
+      "Cause": "Inventory unavailable; payment refunded."
+    }
+  }
+}
