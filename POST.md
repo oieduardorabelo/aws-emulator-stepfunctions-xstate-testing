@@ -14,11 +14,15 @@ This guide walks you through the setup. We build a 14-state order saga with an e
 
 ## Why XState + `@xstate/graph` works like TLA+ / TLC here
 
-**[AWS Emulator](https://github.com/aws/aws-emulator)** is a local, in-memory AWS API emulator from AWS, built from the same Smithy models (AWS's service schema language) as the AWS SDKs. You run it on `127.0.0.1:9297`, point your SDK clients at it, and calls to IAM, Lambda, DynamoDB, SQS, and Step Functions run locally without an AWS account.
+**[AWS Emulator](https://github.com/aws/aws-emulator)** is a local, in-memory AWS API emulator from AWS, built from the same Smithy models (AWS's service schema language) as the AWS SDKs.
 
-Why use XState v5 instead of writing TLA+ + TLC specs, or hand-rolling a BFS graph loop?
+You run it on `127.0.0.1:9297`, point your SDK clients at it, and calls to IAM, Lambda, DynamoDB, SQS, and Step Functions run locally without an AWS account.
 
-TLA+ gives you two main checks via TLC: **safety invariants** (bad states never happen) and **temporal liveness with fairness** (every execution eventually reaches termination under weak fairness, written `<>Terminal`). On a finite workflow graph, both are properties of the **graph runner**, not unique to TLA+'s language:
+Why use XState v5 instead of writing TLA+ and TLC specs, or hand-rolling a Breadth First Search (BFS) graph loop?
+
+TLA+ gives you two main checks via TLC: **safety invariants** (bad states never happen) and **temporal liveness with fairness** (every execution eventually reaches termination under weak fairness, written `<>Terminal`).
+
+On a finite workflow graph, both are properties of the **graph runner**, not unique to TLA+'s language:
 
 1. **`buildMachineFromAsl()` compiles `src/order_workflow.asl.json` into XState v5** (`StartAt`, `States`, `Next`, `Catch`, `Fail`, `Succeed`) and attaches domain task effects and invariants from your test oracle.
 2. **`@xstate/graph` (`getAdjacencyMap`, `getSimplePaths`)** builds the exact reachable transition graph (`19` distinct states, `6` terminal paths) from the real ASL topology instead of duplicating states by hand or maintaining a manual BFS queue.
@@ -99,7 +103,11 @@ export async function handler(event: ValidateOrderEvent): Promise<ValidateOrderR
 }
 ```
 
-Two downstream states (`AuthorizePayment` and `ReserveInventory`) pause via `.waitForTaskToken` for test-driven payment/inventory workers. On `InventoryUnavailable`, `RefundPayment` sends an SQS task token to our **real SQS Event Source Mapping Lambda** in `src/handlers/process-refund.ts`. That worker parses each SQS batch record, writes `refundId` and `refundedAmount` to DynamoDB (`attribute_exists(orderId)`), calls `SendTaskSuccess` back to Step Functions, and returns `batchItemFailures` for any poisoned message:
+Two downstream states (`AuthorizePayment` and `ReserveInventory`) pause via `.waitForTaskToken` for test-driven payment/inventory workers.
+
+On `InventoryUnavailable`, `RefundPayment` sends an SQS task token to our **real SQS Event Source Mapping Lambda** in `src/handlers/process-refund.ts`. 
+
+That worker parses each SQS batch record, writes `refundId` and `refundedAmount` to DynamoDB (`attribute_exists(orderId)`), calls `SendTaskSuccess` back to Step Functions, and returns `batchItemFailures` for any poisoned message:
 
 ```ts
 export async function handler(event: SqsEvent): Promise<SqsBatchResponse> {
@@ -148,7 +156,9 @@ export async function handler(event: SqsEvent): Promise<SqsBatchResponse> {
 
 In `tests/helpers/model-checker.ts`, `buildMachineFromAsl()` reads `src/order_workflow.asl.json`, creates XState v5 transitions from every `Next` and `Catch` rule in the real workflow, and binds `TASK_ORACLE` (the business guards and context effects per step using `ORDER_STATUS`, `WORKFLOW_ERROR`, and `isValidOrderAmount()` from `src/domain/order-contract.ts`).
 
-If someone deletes a `Catch` edge in `order_workflow.asl.json` or routes `ReserveInventory` past `RefundPayment`, `@xstate/graph` catches it directly on the real ASL topology before Docker even runs a container. Then `exploreAllPaths()` runs `getAdjacencyMap` and `getSimplePaths` across the 4 input combinations (`orderExists` in `{false, true}` and `amount` in `{0, 100}`), and `assertWeakFairTermination(adj)` checks five safety invariants:
+If someone deletes a `Catch` edge in `order_workflow.asl.json` or routes `ReserveInventory` past `RefundPayment`, `@xstate/graph` catches it directly on the real ASL topology before Docker even runs a container. 
+
+Then `exploreAllPaths()` runs `getAdjacencyMap` and `getSimplePaths` across the 4 input combinations (`orderExists` in `{false, true}` and `amount` in `{0, 100}`), and `assertWeakFairTermination(adj)` checks five safety invariants:
 
 - `NoConfirmedWithoutValidationPaymentAndInventory`
 - `RefundedOnInventoryFailure`
@@ -169,7 +179,11 @@ If someone deletes a `Catch` edge in `order_workflow.asl.json` or routes `Reserv
 }
 ```
 
-It then builds reverse edges from `adjacencyMapToArray(adj)` and runs a backward BFS from every `status === "done"` (`type: "final"`) node. That proves two things at once: no non-terminal state has zero outgoing transitions (deadlock freedom), and every reachable state has a fair path to termination (`<>Terminal`, temporal liveness under weak fairness). In `0.08ms`, `exploreAllPaths()` visits `19` distinct states and returns all **6** reachable terminal paths:
+It then builds reverse edges from `adjacencyMapToArray(adj)` and runs a backward BFS from every `status === "done"` (`type: "final"`) node.
+
+That proves two things at once: no non-terminal state has zero outgoing transitions (deadlock freedom), and every reachable state has a fair path to termination (`<>Terminal`, temporal liveness under weak fairness).
+
+In `0.08ms`, `exploreAllPaths()` visits `19` distinct states and returns all **6** reachable terminal paths:
 
 1. `exists=false_amt=0_pay=NONE_inv=NONE` (`ValidateOrder -> RejectInvalidOrder`)
 2. `exists=true_amt=0_pay=NONE_inv=NONE` (`ValidateOrder -> RejectInvalidOrder`, DynamoDB keeps `EXISTING`)
@@ -180,7 +194,9 @@ It then builds reverse edges from `adjacencyMapToArray(adj)` and runs a backward
 
 ## Step 2: Start AWS Emulator and provision the workflow
 
-AWS does not publish a prebuilt Docker image for AWS Emulator. `docker/Dockerfile` builds one from Amazon Linux 2023 and the official RPM (`aarch64` on Apple Silicon, `x86_64` on Intel/AMD), following the [Docker guide](https://docs.aws.amazon.com/emulator/latest/userguide/getting-started-docker.html):
+AWS does not publish a prebuilt Docker image for AWS Emulator.
+
+`docker/Dockerfile` builds one from Amazon Linux 2023 and the official RPM (`aarch64` on Apple Silicon, `x86_64` on Intel/AMD), following the [Docker guide](https://docs.aws.amazon.com/emulator/latest/userguide/getting-started-docker.html):
 
 ```dockerfile
 FROM public.ecr.aws/amazonlinux/amazonlinux:2023-minimal
@@ -195,7 +211,9 @@ ENV HOME=/home/emulator EMULATOR_BIND_ADDRESS=0.0.0.0
 ENTRYPOINT ["aws-emulator"]
 ```
 
-You do not have to build the image or export credentials by hand. `createEmulatorClients()` in `tests/helpers/emulator.ts` handles it:
+You do not have to build the image or export credentials by hand. 
+
+`createEmulatorClients()` in `tests/helpers/emulator.ts` handles it:
 
 1. Checks `https://127.0.0.1:9297/__admin/health` using `~/.aws/emulator/9297/ca.pem`.
 2. If the emulator is not running, builds `aws-emulator:latest` for your CPU architecture, and mounts `~/.aws/emulator` into the container, starts it on `127.0.0.1:9297` with `--telemetry off`, and waits for `/__admin/health`. On startup, the container writes its self-signed `ca.pem` and `emulator_credentials` into that mounted folder.
@@ -247,13 +265,15 @@ const verifiedState = verifyExecutionTrace({
 const sideEffects = await readOrderSideEffects(clients, workflow, orderId);
 ```
 
-`verifyExecutionTrace()` replays every `StateEntered` event from `GetExecutionHistory` through XState's `initialTransition()` and `transition()` functions (rejecting self-loops with `Object.is(next, snapshot)`), checking invariants at every step and requiring a `done` terminal state. Additional checks prove `verifyExecutionTrace()` rejects illegal transitions and incomplete traces, and invoke `process-refund` with malformed SQS records to verify `batchItemFailures`.
+`verifyExecutionTrace()` replays every `StateEntered` event from `GetExecutionHistory` through XState's `initialTransition()` and `transition()` functions (rejecting self-loops with `Object.is(next, snapshot)`), checking invariants at every step and requiring a `done` terminal state.
+
+Additional checks prove `verifyExecutionTrace()` rejects illegal transitions and incomplete traces, and invoke `process-refund` with malformed SQS records to verify `batchItemFailures`.
 
 Finally, `buildCoverageAttestation()` checks that **100% of the 14 ASL states** and **100% of the 6 model paths** were executed and verified, writing `.cache/verification-attestation.json` with a SHA-256 digest of `src/order_workflow.asl.json`.
 
 ## Run everything in one command
 
-With Docker running, Terraform (`>= 1.6`), and Bun installed (and no Java, AWS account, or manual environment setup):
+With Docker running, Terraform (`>= 1.6`), and Bun installed:
 
 ```bash
 bun run verify
@@ -333,7 +353,9 @@ Ran 11 tests across 1 file. [15.46s]
 
 ## The sharp edges
 
-**Mark `@aws-sdk/*` external when bundling `nodejs22.x` Lambdas for AWS Emulator:** Bundling `@aws-sdk/client-dynamodb` directly into your handler zip caused `TypeError: object is not extensible` inside AWS Emulator's Lambda runtime. Passing `external: ["@aws-sdk/*"]` to `Bun.build` uses the built-in `NODE_PATH` SDKs inside `/opt/nodejs/node22/node_modules`, and AWS Emulator routes `DynamoDBClient` and `SFNClient` back to the emulator automatically.
+**Mark `@aws-sdk/*` external when bundling `nodejs22.x` Lambdas for AWS Emulator:** Bundling `@aws-sdk/client-dynamodb` directly into your handler zip caused `TypeError: object is not extensible` inside AWS Emulator's Lambda runtime. 
+
+Passing `external: ["@aws-sdk/*"]` to `Bun.build` uses the built-in `NODE_PATH` SDKs inside `/opt/nodejs/node22/node_modules`, and AWS Emulator routes `DynamoDBClient` and `SFNClient` back to the emulator automatically.
 
 **Wait for SQS Event Source Mapping `Enabled` before starting executions:** `CreateEventSourceMapping` returns in state `Creating`. Polling `GetEventSourceMappingCommand` until `State === "Enabled"` prevents `.waitForTaskToken` SQS callbacks from waiting in the queue before the Lambda poller starts.
 
@@ -343,7 +365,7 @@ Ran 11 tests across 1 file. [15.46s]
 
 **Keep `127.0.0.1` as the emulator host:** The emulator binds to `127.0.0.1:9297` and signs `ca.pem` for that address. Switching to `localhost` also trips virtual-host rewrites in AWS SDK v3 if you add S3 later.
 
-**Check `aws/aws-emulator` `issues/things-that-do-not-work/` before adding complex ASL features:** As of November 2026, `Credentials.RoleArn` on a Task, Activity tasks inside `Map`/`Parallel`, and `Catch` on `States.Timeout` have documented gaps in AWS Emulator.
+**Check `aws/aws-emulator` before adding complex ASL features:** As of November 2026, `Credentials.RoleArn` on a Task, Activity tasks inside `Map`/`Parallel`, and `Catch` on `States.Timeout` have documented gaps in AWS Emulator.
 
 **Set `ResultPath` explicitly on Lambda, DynamoDB, and SQS tasks:** Omitting `ResultPath` replaces the state input payload (`$`) with the task response and drops `$.orderId` and `$.amount` for downstream states.
 
@@ -355,7 +377,7 @@ Ran 11 tests across 1 file. [15.46s]
 
 **Positives**
 
-- Single command (`bun run verify`) runs XState v5 + `@xstate/graph` model checking, weak-fair termination (`<>Terminal`), AWS Emulator execution, trace verification, and coverage attestation with zero JVM tooling.
+- Single command (`bun run verify`) runs XState v5 + `@xstate/graph` model checking, weak-fair termination (`<>Terminal`), AWS Emulator execution, trace verification, and coverage attestation.
 - `tests/` stays small and readable as four building blocks (`model-checker.ts`, `emulator.ts`, `step-functions.ts`, `order-workflow.test.ts`).
 - 100% of the 14 ASL states and 100% of the 6 reachable paths are exercised and attested against the `src/order_workflow.asl.json` SHA-256 hash.
 
@@ -373,7 +395,7 @@ I did not test `EXPRESS` workflows, `Map` or `Parallel` states, `provided.al2023
 
 ## Wrapping up
 
-You do not need a sandbox AWS account, static mock files, or a separate JVM model checker to get both invariant checks and weak-fair termination for finite Step Functions workflows.
+You do not need a sandbox AWS account, static mock files, or a separate model checker to get both invariant checks and weak-fair termination for finite Step Functions workflows.
 
 Combining **XState v5**, **`@xstate/graph`**, and a short weak-fairness graph runner keeps every test helper readable, runs all reachable paths against real emulated Lambda, DynamoDB, SQS, and Step Functions services, and outputs a verifiable 100% coverage attestation in one command.
 
