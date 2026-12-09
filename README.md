@@ -20,14 +20,17 @@ See [`POST.md`](POST.md) for the full walkthrough.
 ```plaintext
 .
 ├── src/
+│   ├── handlers/
+│   │   └── validate-order.ts       # External TypeScript Lambda handler
 │   ├── order_workflow.asl.json     # 12-state Step Functions ASL definition
+│   ├── validate_order_workflow.asl.json # Step Functions ASL invoking validate-order Lambda
 │   └── order-machine.ts            # XState v5 specification & safety invariants
 ├── tests/
 │   ├── helpers/
-│   │   ├── emulator.ts             # Starts AWS Emulator & provisions AWS resources
+│   │   ├── emulator.ts             # Starts AWS Emulator, bundles Lambda & provisions AWS resources
 │   │   ├── runner.ts               # Step Functions + SQS callback runner
 │   │   └── trace-verifier.ts       # Extracts GetExecutionHistory & replays XState
-│   └── order-workflow.test.ts      # 4 end-to-end scenarios + 3 XState verifier unit tests
+│   └── order-workflow.test.ts      # 4 saga scenarios + 3 XState tests + 2 Lambda invoke tests
 ├── docker/
 │   └── Dockerfile                  # Builds AWS Emulator from AWS's AL2023 RPM
 ├── assets/
@@ -51,6 +54,6 @@ What `bun run verify` does:
 
 1. Installs npm dependencies (`bun install`).
 2. Runs strict TypeScript checks (`tsc --noEmit`).
-3. Runs `bun test`, whose `beforeAll` hook builds and starts `aws-emulator:latest` on `127.0.0.1:9297` if it is not already healthy, provisions a DynamoDB table (waiting for `ACTIVE`), SQS queues, a scoped IAM role, and the Step Functions state machine, then runs all 4 scenarios and the 3 XState verifier tests.
+3. Runs `bun test`, whose `beforeAll` hook builds and starts `aws-emulator:latest` on `127.0.0.1:9297` if it is not already healthy, provisions a DynamoDB table (waiting for `ACTIVE`), SQS queues, a `nodejs22.x` Lambda bundled from TypeScript (waiting for `Active`), scoped IAM roles, and the Step Functions state machines, then runs all 9 tests.
 
 *(Note: The first run downloads the Amazon Linux 2023 RPM to build `aws-emulator:latest` and leaves the container running on `127.0.0.1:9297` so repeat runs finish in seconds.)*

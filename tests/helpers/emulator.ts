@@ -4,6 +4,11 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { CreateTableCommand, DynamoDBClient, waitUntilTableExists } from "@aws-sdk/client-dynamodb";
 import { CreateRoleCommand, IAMClient, PutRolePolicyCommand } from "@aws-sdk/client-iam";
+import {
+  CreateFunctionCommand,
+  LambdaClient,
+  waitUntilFunctionActiveV2,
+} from "@aws-sdk/client-lambda";
 import { CreateStateMachineCommand, SFNClient } from "@aws-sdk/client-sfn";
 import { CreateQueueCommand, GetQueueAttributesCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { NodeHttpHandler } from "@smithy/node-http-handler";
@@ -11,6 +16,8 @@ import { NodeHttpHandler } from "@smithy/node-http-handler";
 const ROOT_DIR = resolve(import.meta.dir, "../..");
 const DOCKER_DIR = join(ROOT_DIR, "docker");
 const ASL_PATH = join(ROOT_DIR, "src", "order_workflow.asl.json");
+const VALIDATE_ASL_PATH = join(ROOT_DIR, "src", "validate_order_workflow.asl.json");
+const VALIDATE_HANDLER_PATH = join(ROOT_DIR, "src", "handlers", "validate-order.ts");
 
 const PORT = Number.parseInt(process.env["AWS_EMULATOR_PORT"] ?? "9297", 10);
 const ENDPOINT = `https://127.0.0.1:${PORT}`;
@@ -27,6 +34,7 @@ export interface EmulatorClients {
   readonly dynamodb: DynamoDBClient;
   readonly sqs: SQSClient;
   readonly sfn: SFNClient;
+  readonly lambda: LambdaClient;
 }
 
 export interface ProvisionedWorkflow {
@@ -169,6 +177,7 @@ export async function createEmulatorClients(): Promise<EmulatorClients> {
     dynamodb: new DynamoDBClient(config),
     sqs: new SQSClient(config),
     sfn: new SFNClient(config),
+    lambda: new LambdaClient(config),
   };
 }
 
@@ -285,4 +294,174 @@ export async function provisionOrderWorkflow(
     refundQueueUrl: refundQ.QueueUrl,
     stateMachineArn: smResp.stateMachineArn,
   };
+}
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function createSingleFileZip(filename: string, content: Uint8Array): Uint8Array {
+  const nameBytes = new TextEncoder().encode(filename);
+  const crc = crc32(content);
+  const size = content.length;
+
+  const lfh = new Uint8Array(30 + nameBytes.length);
+  const lfhView = new DataView(lfh.buffer);
+  lfhView.setUint32(0, 0x04034b50, true);
+  lfhView.setUint16(4, 20, true);
+  lfhView.setUint32(14, crc, true);
+  lfhView.setUint32(18, size, true);
+  lfhView.setUint32(22, size, true);
+  lfhView.setUint16(26, nameBytes.length, true);
+  lfh.set(nameBytes, 30);
+
+  const cdh = new Uint8Array(46 + nameBytes.length);
+  const cdhView = new DataView(cdh.buffer);
+  cdhView.setUint32(0, 0x02014b50, true);
+  cdhView.setUint16(4, 20, true);
+  cdhView.setUint16(6, 20, true);
+  cdhView.setUint32(16, crc, true);
+  cdhView.setUint32(20, size, true);
+  cdhView.setUint32(24, size, true);
+  cdhView.setUint16(28, nameBytes.length, true);
+  cdh.set(nameBytes, 46);
+
+  const cdOffset = lfh.length + size;
+  const eocd = new Uint8Array(22);
+  const eocdView = new DataView(eocd.buffer);
+  eocdView.setUint32(0, 0x06054b50, true);
+  eocdView.setUint16(8, 1, true);
+  eocdView.setUint16(10, 1, true);
+  eocdView.setUint32(12, cdh.length, true);
+  eocdView.setUint32(16, cdOffset, true);
+
+  const out = new Uint8Array(cdOffset + cdh.length + eocd.length);
+  out.set(lfh, 0);
+  out.set(content, lfh.length);
+  out.set(cdh, cdOffset);
+  out.set(eocd, cdOffset + cdh.length);
+  return out;
+}
+
+async function bundleTypeScriptLambda(entryPath: string): Promise<Uint8Array> {
+  const build = await Bun.build({
+    entrypoints: [entryPath],
+    target: "node",
+    format: "esm",
+  });
+  if (!build.success || !build.outputs[0]) {
+    throw new Error(`Failed to bundle ${entryPath}: ${JSON.stringify(build.logs)}`);
+  }
+  const jsText = await build.outputs[0].text();
+  return createSingleFileZip("index.mjs", new TextEncoder().encode(jsText));
+}
+
+export async function provisionLambdaValidationWorkflow(
+  clients: EmulatorClients,
+  runId = crypto.randomUUID().slice(0, 8),
+): Promise<{ readonly functionArn: string; readonly stateMachineArn: string }> {
+  const lambdaRoleName = `lambda-validate-role-${runId}`;
+  const sfnRoleName = `sfn-validate-role-${runId}`;
+  const functionName = `validate-order-${runId}`;
+
+  const [lambdaRoleResp, sfnRoleResp, zipBytes] = await Promise.all([
+    clients.iam.send(
+      new CreateRoleCommand({
+        RoleName: lambdaRoleName,
+        AssumeRolePolicyDocument: JSON.stringify({
+          Version: "2012-10-17",
+          Statement: [
+            {
+              Effect: "Allow",
+              Principal: { Service: "lambda.amazonaws.com" },
+              Action: "sts:AssumeRole",
+            },
+          ],
+        }),
+      }),
+    ),
+    clients.iam.send(
+      new CreateRoleCommand({
+        RoleName: sfnRoleName,
+        AssumeRolePolicyDocument: JSON.stringify({
+          Version: "2012-10-17",
+          Statement: [
+            {
+              Effect: "Allow",
+              Principal: { Service: "states.amazonaws.com" },
+              Action: "sts:AssumeRole",
+            },
+          ],
+        }),
+      }),
+    ),
+    bundleTypeScriptLambda(VALIDATE_HANDLER_PATH),
+  ]);
+
+  const lambdaRoleArn = lambdaRoleResp.Role?.Arn;
+  const sfnRoleArn = sfnRoleResp.Role?.Arn;
+  if (!lambdaRoleArn || !sfnRoleArn) {
+    throw new Error("IAM CreateRole returned no Role.Arn");
+  }
+
+  const fnResp = await clients.lambda.send(
+    new CreateFunctionCommand({
+      FunctionName: functionName,
+      Runtime: "nodejs22.x",
+      Role: lambdaRoleArn,
+      Handler: "index.handler",
+      Code: { ZipFile: zipBytes },
+    }),
+  );
+  await waitUntilFunctionActiveV2(
+    { client: clients.lambda, maxWaitTime: 30 },
+    { FunctionName: functionName },
+  );
+
+  const functionArn = fnResp.FunctionArn;
+  if (!functionArn) {
+    throw new Error("Lambda CreateFunction returned no FunctionArn");
+  }
+
+  await clients.iam.send(
+    new PutRolePolicyCommand({
+      RoleName: sfnRoleName,
+      PolicyName: "InvokeValidateOrderLambda",
+      PolicyDocument: JSON.stringify({
+        Version: "2012-10-17",
+        Statement: [
+          {
+            Effect: "Allow",
+            Action: ["lambda:InvokeFunction"],
+            Resource: functionArn,
+          },
+        ],
+      }),
+    }),
+  );
+
+  const definition = readFileSync(VALIDATE_ASL_PATH, "utf-8").replaceAll(
+    "${VALIDATE_ORDER_FN_ARN}",
+    functionArn,
+  );
+  const smResp = await clients.sfn.send(
+    new CreateStateMachineCommand({
+      name: `validate-order-workflow-${runId}`,
+      definition,
+      roleArn: sfnRoleArn,
+      type: "STANDARD",
+    }),
+  );
+  if (!smResp.stateMachineArn) {
+    throw new Error("SFN CreateStateMachine returned no stateMachineArn");
+  }
+
+  return { functionArn, stateMachineArn: smResp.stateMachineArn };
 }

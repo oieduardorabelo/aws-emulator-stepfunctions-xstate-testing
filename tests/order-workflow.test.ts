@@ -1,8 +1,14 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import {
+  DescribeExecutionCommand,
+  GetExecutionHistoryCommand,
+  StartExecutionCommand,
+} from "@aws-sdk/client-sfn";
+import {
   type EmulatorClients,
   type ProvisionedWorkflow,
   createEmulatorClients,
+  provisionLambdaValidationWorkflow,
   provisionOrderWorkflow,
 } from "./helpers/emulator.ts";
 import { runOrderWorkflow } from "./helpers/runner.ts";
@@ -135,5 +141,67 @@ describe("Order Step Functions workflow on AWS Emulator", () => {
         states: ["RecordOrder", "AuthorizePayment"],
       }),
     ).toThrow(/Expected trace to reach a final state/);
+  });
+});
+
+describe("Step Functions + TypeScript Lambda on AWS Emulator", () => {
+  let clients: EmulatorClients;
+  let stateMachineArn: string;
+
+  beforeAll(async () => {
+    clients = await createEmulatorClients();
+    ({ stateMachineArn } = await provisionLambdaValidationWorkflow(clients));
+  });
+
+  async function runValidation(input: { readonly orderId: string; readonly amount: number }) {
+    const start = await clients.sfn.send(
+      new StartExecutionCommand({
+        stateMachineArn,
+        name: `lambda-run-${crypto.randomUUID().slice(0, 12)}`,
+        input: JSON.stringify(input),
+      }),
+    );
+    if (!start.executionArn) {
+      throw new Error("StartExecution returned no executionArn");
+    }
+
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const desc = await clients.sfn.send(
+        new DescribeExecutionCommand({ executionArn: start.executionArn }),
+      );
+      if (desc.status && desc.status !== "RUNNING") {
+        const hist = await clients.sfn.send(
+          new GetExecutionHistoryCommand({ executionArn: start.executionArn }),
+        );
+        const states = (hist.events ?? [])
+          .filter((e) => (e.type ?? "").endsWith("StateEntered"))
+          .map((e) => e.stateEnteredEventDetails?.name);
+        return { status: desc.status, error: desc.error, output: desc.output, states };
+      }
+      await Bun.sleep(50);
+    }
+
+    throw new Error(`Execution ${start.executionArn} did not finish within 15s`);
+  }
+
+  test("Lambda Task succeeds when TypeScript handler validates order", async () => {
+    const result = await runValidation({ orderId: "ord-123", amount: 100 });
+
+    expect(result.status).toBe("SUCCEEDED");
+    expect(result.states).toEqual(["ValidateOrder", "OrderValidated"]);
+    expect(JSON.parse(result.output ?? "{}")).toEqual({
+      orderId: "ord-123",
+      amount: 100,
+      validation: { valid: true },
+    });
+  });
+
+  test("Lambda Task catches InvalidOrderError thrown by TypeScript handler", async () => {
+    const result = await runValidation({ orderId: "ord-123", amount: 0 });
+
+    expect(result.status).toBe("FAILED");
+    expect(result.error).toBe("InvalidOrder");
+    expect(result.states).toEqual(["ValidateOrder", "RejectInvalidOrder"]);
   });
 });

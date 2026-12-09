@@ -25,8 +25,10 @@ Here is how the repository separates workflow code (`src/`) from test harness bo
 | File | Role | What it owns |
 |---|---|---|
 | `src/order_workflow.asl.json` | Workflow source | Step Functions state machine definition (`Choice`, `Catch`, callbacks) |
+| `src/validate_order_workflow.asl.json` | Workflow source | Step Functions workflow invoking an external Lambda function |
+| `src/handlers/validate-order.ts` | Lambda source | External TypeScript handler (`InvalidOrderError` validation) |
 | `src/order-machine.ts` | Workflow spec | XState v5 state machine and 4 safety invariants |
-| `tests/helpers/emulator.ts` | Test boilerplate | Starts AWS Emulator in Docker and provisions IAM, DynamoDB, SQS, and Step Functions |
+| `tests/helpers/emulator.ts` | Test boilerplate | Starts AWS Emulator, bundles TypeScript Lambda, and provisions AWS resources |
 | `tests/helpers/runner.ts` | Test boilerplate | Drives `StartExecution`, replies to SQS `.waitForTaskToken` callbacks, and reads DynamoDB and SQS |
 | `tests/helpers/trace-verifier.ts` | Test boilerplate | Extracts `GetExecutionHistory` events and replays them through XState |
 
@@ -41,7 +43,10 @@ The project is in the [aws-emulator-stepfunctions-xstate-testing](https://github
 ```plaintext
 aws-emulator-stepfunctions-xstate-testing/
 ├── src/
+│   ├── handlers/
+│   │   └── validate-order.ts
 │   ├── order_workflow.asl.json
+│   ├── validate_order_workflow.asl.json
 │   └── order-machine.ts
 ├── tests/
 │   ├── helpers/
@@ -185,6 +190,32 @@ Watch out for one XState behaviour when using `transition()` as a verifier: by d
 2. `Object.is(next, snapshot)` throws when a guard rejects a path (like a duplicate `orderId` taking `RecordOrder -> AuthorizePayment`).
 3. `snapshot.status !== "done"` throws if an execution stops early before reaching a final state.
 
+## Bonus: Calling an external TypeScript Lambda function
+
+Direct DynamoDB and SQS integrations are great when Step Functions can talk to AWS services without custom code, though most workflows also invoke external Lambda functions.
+
+`src/handlers/validate-order.ts` shows how to test a real TypeScript Lambda inside AWS Emulator alongside `src/validate_order_workflow.asl.json`:
+
+```ts
+export class InvalidOrderError extends Error {
+  public constructor(message: string) {
+    super(message);
+    this.name = "InvalidOrderError";
+  }
+}
+
+export async function handler(event: ValidateOrderEvent) {
+  if (!event.orderId || event.amount <= 0) {
+    throw new InvalidOrderError("Order amount must be greater than zero.");
+  }
+  return { valid: true, orderId: event.orderId };
+}
+```
+
+In `tests/helpers/emulator.ts`, `provisionLambdaValidationWorkflow()` bundles that TypeScript file with `Bun.build` (`target: "node"`), packs it into an in-memory ZIP, creates a `nodejs22.x` Lambda function, waits until it becomes `Active` via `waitUntilFunctionActiveV2`, and wires Step Functions to invoke it via `arn:aws:states:::lambda:invoke`.
+
+Two extra tests in `tests/order-workflow.test.ts` exercise both outcomes: a valid order returning `{ valid: true }` and a `0` amount throwing `InvalidOrderError`, which Step Functions catches and routes to `RejectInvalidOrder`.
+
 ## Run everything in one command
 
 With Docker running and Bun installed (and no AWS account or environment setup):
@@ -193,36 +224,38 @@ With Docker running and Bun installed (and no AWS account or environment setup):
 bun run verify
 ```
 
-This runs `bun install`, `tsc --noEmit`, builds and starts AWS Emulator if needed, and runs all four Step Functions scenarios plus the three XState verifier tests:
+This runs `bun install`, `tsc --noEmit`, builds and starts AWS Emulator if needed, and runs all four saga scenarios, three XState verifier tests, and two TypeScript Lambda invoke tests:
 
 ```plaintext
 $ bun install && bun run typecheck && bun test --timeout 120000
 bun install v1.4.5 (a7733435c)
 
-Checked 39 installs across 40 packages (no changes) [17.00ms]
+Checked 40 installs across 41 packages (no changes) [11.00ms]
 $ tsc --noEmit
 bun test v1.4.5 (a7733435c)
 
 tests/order-workflow.test.ts:
-✓ Order Step Functions workflow on AWS Emulator > Scenario 1: Happy path confirms order in DynamoDB with no refund [586.09ms]
-✓ Order Step Functions workflow on AWS Emulator > Scenario 2: Payment declined stops before inventory and marks order FAILED [570.79ms]
-✓ Order Step Functions workflow on AWS Emulator > Scenario 3: Inventory unavailable triggers SQS refund and marks order REFUNDED [592.27ms]
-✓ Order Step Functions workflow on AWS Emulator > Scenario 4: Duplicate orderId is rejected without overwriting existing DynamoDB item [540.21ms]
-✓ Order Step Functions workflow on AWS Emulator > XState verifier catches a broken trace that skips RefundPayment [0.89ms]
-✓ Order Step Functions workflow on AWS Emulator > XState guard rejects duplicate order taking new-order branch [0.24ms]
-✓ Order Step Functions workflow on AWS Emulator > XState verifier rejects an incomplete trace that does not reach a final state [0.17ms]
+✓ Order Step Functions workflow on AWS Emulator > Scenario 1: Happy path confirms order in DynamoDB with no refund [585.10ms]
+✓ Order Step Functions workflow on AWS Emulator > Scenario 2: Payment declined stops before inventory and marks order FAILED [564.25ms]
+✓ Order Step Functions workflow on AWS Emulator > Scenario 3: Inventory unavailable triggers SQS refund and marks order REFUNDED [601.34ms]
+✓ Order Step Functions workflow on AWS Emulator > Scenario 4: Duplicate orderId is rejected without overwriting existing DynamoDB item [555.83ms]
+✓ Order Step Functions workflow on AWS Emulator > XState verifier catches a broken trace that skips RefundPayment [1.66ms]
+✓ Order Step Functions workflow on AWS Emulator > XState guard rejects duplicate order taking new-order branch [0.43ms]
+✓ Order Step Functions workflow on AWS Emulator > XState verifier rejects an incomplete trace that does not reach a final state [0.41ms]
+✓ Step Functions + TypeScript Lambda on AWS Emulator > Lambda Task succeeds when TypeScript handler validates order [559.75ms]
+✓ Step Functions + TypeScript Lambda on AWS Emulator > Lambda Task catches InvalidOrderError thrown by TypeScript handler [535.01ms]
 
- 7 pass
+ 9 pass
  0 fail
- 22 expect() calls
-Ran 7 tests across 1 file. [4.60s]
+ 28 expect() calls
+Ran 9 tests across 1 file. [6.67s]
 ```
 
 The first run takes longer while Docker downloads the AL2023 RPM and builds `aws-emulator:latest`. Later runs reuse the container on `127.0.0.1:9297` and finish in a few seconds.
 
 ## The sharp edges
 
-**Wait for DynamoDB `ACTIVE` after `CreateTable`:** AWS Emulator returns `TableStatus: "CREATING"` right after `CreateTableCommand` and rejects immediate `PutItem` or `GetItem` calls with `ResourceNotFoundException` until the table turns `ACTIVE`. Calling `waitUntilTableExists(...)` in `tests/helpers/emulator.ts` avoids that race.
+**Wait for DynamoDB `ACTIVE` and Lambda `Active` after creation:** AWS Emulator starts new DynamoDB tables in `CREATING` and new Lambda functions in `Pending`. Immediate calls fail with `ResourceNotFoundException` or `ResourceConflictException` until you call `waitUntilTableExists(...)` and `waitUntilFunctionActiveV2(...)` (also note AWS Emulator runs Python and Node.js Lambda runtimes, not custom `provided.al2023` runtimes).
 
 **Everything lives in memory:** Stopping the AWS Emulator container wipes IAM roles, DynamoDB tables, SQS queues, and Step Functions executions, and rotates `ca.pem` and `emulator_credentials` on the next start. That works well for isolated CI runs, not for persistent state.
 
@@ -253,9 +286,9 @@ The first run takes longer while Docker downloads the AL2023 RPM and builds `aws
 
 ## What I tested, and what I did not
 
-I tested a `STANDARD` Step Functions workflow with DynamoDB conditional writes (`PutItem` and `UpdateItem`), SQS `.waitForTaskToken` callbacks, and four scenarios using Bun 1.4.5, Docker, and AWS Emulator on macOS arm64.
+I tested a `STANDARD` Step Functions workflow with DynamoDB conditional writes (`PutItem` and `UpdateItem`), SQS `.waitForTaskToken` callbacks, and an external `nodejs22.x` TypeScript Lambda (`arn:aws:states:::lambda:invoke`) using Bun 1.4.5, Docker, and AWS Emulator on macOS arm64.
 
-I did not test `EXPRESS` workflows, `Map` or `Parallel` states, Lambda tasks, least-privilege IAM enforcement on real AWS, or concurrent executions racing on the same `orderId`.
+I did not test `EXPRESS` workflows, `Map` or `Parallel` states, `provided.al2023` Lambda runtimes, least-privilege IAM enforcement on real AWS, or concurrent executions racing on the same `orderId`.
 
 ## Wrapping up
 
