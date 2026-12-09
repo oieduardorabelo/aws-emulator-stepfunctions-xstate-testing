@@ -9,14 +9,19 @@ import {
 } from "@aws-sdk/client-sfn";
 import { DeleteMessageCommand, ReceiveMessageCommand } from "@aws-sdk/client-sqs";
 import type { EmulatorClients, ProvisionedWorkflow } from "./emulator.ts";
-import { type TlaScenario, extractStatesFromHistory, validateTraceWithTlc } from "./tlc.ts";
+import type { ScenarioPath } from "./model-checker.ts";
 
-export interface RunOrderResult {
-  readonly status: string;
-  readonly error: string | undefined;
-  readonly states: readonly string[];
-  readonly actualLedger: string | undefined;
-  readonly refundCount: number;
+export async function seedExistingOrder(
+  clients: EmulatorClients,
+  tableName: string,
+  orderId: string,
+): Promise<void> {
+  await clients.dynamodb.send(
+    new PutItemCommand({
+      TableName: tableName,
+      Item: { orderId: { S: orderId }, status: { S: "EXISTING" }, amount: { N: "50" } },
+    }),
+  );
 }
 
 async function replyCallback(
@@ -29,7 +34,6 @@ async function replyCallback(
   const resp = await clients.sqs.send(
     new ReceiveMessageCommand({ QueueUrl: queueUrl, MaxNumberOfMessages: 5, WaitTimeSeconds: 0 }),
   );
-
   for (const msg of resp.Messages ?? []) {
     if (!msg.Body || !msg.ReceiptHandle) continue;
     const body = JSON.parse(msg.Body) as { orderId: string; taskToken: string };
@@ -57,30 +61,16 @@ async function replyCallback(
     );
     return true;
   }
-
   return false;
 }
 
-export async function runTlaScenario(input: {
+export async function driveExecutionToCompletion(input: {
   readonly clients: EmulatorClients;
   readonly workflow: ProvisionedWorkflow;
-  readonly scenario: TlaScenario;
-}): Promise<RunOrderResult> {
-  const { clients, workflow, scenario } = input;
-  const orderId = `ord-${crypto.randomUUID().slice(0, 10)}`;
-
-  if (scenario.orderExists) {
-    await clients.dynamodb.send(
-      new PutItemCommand({
-        TableName: workflow.tableName,
-        Item: {
-          orderId: { S: orderId },
-          status: { S: "EXISTING" },
-          amount: { N: "50" },
-        },
-      }),
-    );
-  }
+  readonly orderId: string;
+  readonly scenario: ScenarioPath;
+}): Promise<{ readonly executionArn: string; readonly status: string; readonly error: string | undefined }> {
+  const { clients, workflow, orderId, scenario } = input;
 
   const start = await clients.sfn.send(
     new StartExecutionCommand({
@@ -89,13 +79,9 @@ export async function runTlaScenario(input: {
       input: JSON.stringify({ orderId, amount: scenario.amount }),
     }),
   );
-  if (!start.executionArn) {
-    throw new Error("StartExecution returned no executionArn");
-  }
+  const executionArn = start.executionArn!;
 
   const deadline = Date.now() + 15_000;
-  let status = "RUNNING";
-  let error: string | undefined;
   let paymentReplied = false;
   let inventoryReplied = false;
 
@@ -119,68 +105,59 @@ export async function runTlaScenario(input: {
       );
     }
 
-    const desc = await clients.sfn.send(
-      new DescribeExecutionCommand({ executionArn: start.executionArn }),
-    );
-    status = desc.status ?? "RUNNING";
-    error = desc.error;
-    if (status === "SUCCEEDED" || status === "FAILED" || status === "TIMED_OUT" || status === "ABORTED") {
-      break;
+    const desc = await clients.sfn.send(new DescribeExecutionCommand({ executionArn }));
+    if (desc.status && desc.status !== "RUNNING") {
+      return { executionArn, status: desc.status, error: desc.error };
     }
     await Bun.sleep(50);
   }
 
-  if (status === "RUNNING") {
-    throw new Error(`Execution ${start.executionArn} did not finish within 15s`);
-  }
+  throw new Error(`Execution ${executionArn} did not finish within 15s`);
+}
 
+export async function readEnteredStates(
+  clients: EmulatorClients,
+  executionArn: string,
+): Promise<readonly string[]> {
   const events: HistoryEvent[] = [];
   let nextToken: string | undefined;
   do {
-    const history = await clients.sfn.send(
+    const page = await clients.sfn.send(
       new GetExecutionHistoryCommand({
-        executionArn: start.executionArn,
+        executionArn,
         includeExecutionData: true,
         ...(nextToken ? { nextToken } : {}),
       }),
     );
-    events.push(...(history.events ?? []));
-    nextToken = history.nextToken;
+    events.push(...(page.events ?? []));
+    nextToken = page.nextToken;
   } while (nextToken);
 
-  const states = extractStatesFromHistory(events);
-  await validateTraceWithTlc({
-    states,
-    orderExists: scenario.orderExists,
-    amount: scenario.amount,
-  });
+  return events
+    .filter((e) => (e.type ?? "").endsWith("StateEntered"))
+    .map((e) => e.stateEnteredEventDetails?.name ?? "");
+}
 
-  const itemResp = await clients.dynamodb.send(
+export async function readOrderSideEffects(
+  clients: EmulatorClients,
+  workflow: ProvisionedWorkflow,
+  orderId: string,
+): Promise<{ readonly ledger: string | undefined; readonly refundCount: number }> {
+  const item = await clients.dynamodb.send(
     new GetItemCommand({ TableName: workflow.tableName, Key: { orderId: { S: orderId } } }),
   );
-  const refundResp = await clients.sqs.send(
-    new ReceiveMessageCommand({
-      QueueUrl: workflow.refundQueueUrl,
-      MaxNumberOfMessages: 10,
-      WaitTimeSeconds: 0,
-    }),
+  const refundMsgs = await clients.sqs.send(
+    new ReceiveMessageCommand({ QueueUrl: workflow.refundQueueUrl, MaxNumberOfMessages: 10, WaitTimeSeconds: 0 }),
   );
-  const refunds = (refundResp.Messages ?? []).filter(
+  const matching = (refundMsgs.Messages ?? []).filter(
     (m) => m.Body && (JSON.parse(m.Body) as { orderId?: string }).orderId === orderId,
   );
-  for (const m of refunds) {
+  for (const m of matching) {
     if (m.ReceiptHandle) {
       await clients.sqs.send(
         new DeleteMessageCommand({ QueueUrl: workflow.refundQueueUrl, ReceiptHandle: m.ReceiptHandle }),
       );
     }
   }
-
-  return {
-    status,
-    error,
-    states,
-    actualLedger: itemResp.Item?.["status"]?.S,
-    refundCount: refunds.length,
-  };
+  return { ledger: item.Item?.["status"]?.S, refundCount: matching.length };
 }

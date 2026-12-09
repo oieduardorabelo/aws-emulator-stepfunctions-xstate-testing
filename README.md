@@ -1,21 +1,21 @@
-# AWS Emulator + AWS Step Functions Formal Verification with TLA+
+# AWS Emulator + AWS Step Functions Verification with TypeScript and Bun
 
-Verify a 14-state AWS Step Functions order saga against **[AWS Emulator](https://github.com/aws/aws-emulator)** (invoking a TypeScript Lambda, DynamoDB, and SQS without an AWS account), exhaustively explore every reachable path with **TLA+ / TLC**, validate every `GetExecutionHistory` trace back against the TLA+ spec, and emit a **100% state and path coverage attestation** in one command.
+Verify a single 14-state AWS Step Functions order saga locally against **[AWS Emulator](https://github.com/aws/aws-emulator)** (invoking a TypeScript Lambda, DynamoDB, and SQS without an AWS account) using a pure TypeScript BFS model checker, trace verifier, and **100% state and path coverage attestation** in one command.
 
 See [`POST.md`](POST.md) for the full walkthrough.
 
-![Architecture overview of AWS Emulator Step Functions formal verification with TLA+ and Bun](assets/architecture-overview.png)
+![Architecture overview of AWS Emulator Step Functions verification with TypeScript and Bun](assets/architecture-overview.png)
 
-## What gets verified
+## How the 4 building blocks work
 
-1. **Formal model check (`spec/OrderWorkflow.tla`):** TLC explores all reachable states (`25` generated, `19` distinct) and checks 6 safety invariants plus liveness (`EventuallyTerminates`).
-2. **Exhaustive AWS Emulator execution (`6/6` TLC paths):** Every reachable terminal path runs live on AWS Emulator (`ValidateOrder` TypeScript Lambda -> `RecordOrder` DynamoDB -> `AuthorizePayment` / `ReserveInventory` SQS callbacks -> `RefundPayment` compensation).
-3. **Formal trace validation (`spec/TraceValidator.tla`):** Every `GetExecutionHistory` trace from AWS Emulator is checked back through TLC.
-4. **Coverage attestation (`.cache/verification-attestation.json`):** Asserts `100%` ASL state coverage (`14/14` states) and `100%` TLC path coverage (`6/6` paths) with SHA-256 digests of the spec and ASL.
+1. **Explore every state (`tests/helpers/model-checker.ts`):** A pure TypeScript breadth-first search explores all `19` distinct reachable states, checks 5 safety invariants, and extracts all `6` terminal paths.
+2. **Drive AWS Emulator (`tests/helpers/emulator.ts`, `tests/helpers/step-functions.ts`):** Starts `aws-emulator` in Docker, bundles `src/handlers/validate-order.ts` into a `nodejs22.x` Lambda, provisions DynamoDB and SQS, and runs every path end-to-end.
+3. **Verify `GetExecutionHistory` (`tests/helpers/model-checker.ts`):** Replays the real Step Functions `StateEntered` events back through the model rules and checks every invariant.
+4. **Emit coverage attestation (`.cache/verification-attestation.json`):** Asserts `100%` ASL state coverage (`14/14` states) and `100%` path coverage (`6/6` paths) with a SHA-256 digest of `src/order_workflow.asl.json`.
 
 ## Layout
 
-`src/` holds your Step Functions workflow and Lambda handler, `spec/` holds your TLA+ specification, and `tests/` holds the AWS Emulator + TLC verification harness.
+`src/` holds your Step Functions workflow and Lambda handler, while `tests/` holds the readable verification building blocks.
 
 ```plaintext
 .
@@ -23,20 +23,16 @@ See [`POST.md`](POST.md) for the full walkthrough.
 │   ├── handlers/
 │   │   └── validate-order.ts       # External TypeScript Lambda handler
 │   └── order_workflow.asl.json     # Single 14-state Step Functions ASL definition
-├── spec/
-│   ├── OrderWorkflow.tla           # TLA+ model with safety invariants & liveness
-│   ├── OrderWorkflow.cfg           # TLC model-checking config
-│   └── TraceValidator.tla          # Validates GetExecutionHistory traces via TLC
 ├── tests/
 │   ├── helpers/
+│   │   ├── model-checker.ts        # Pure TypeScript BFS prover, trace verifier & attestation
 │   │   ├── emulator.ts             # Starts AWS Emulator, bundles Lambda & provisions AWS resources
-│   │   ├── runner.ts               # Drives TLC scenarios & SQS callbacks on AWS Emulator
-│   │   └── tlc.ts                  # Runs TLC model checks, trace validation & coverage attestation
-│   └── order-workflow.test.ts      # Exhaustive TLC + AWS Emulator suite
+│   │   └── step-functions.ts       # Focused Step Functions & SQS callback building blocks
+│   └── order-workflow.test.ts      # 4-step exhaustive test suite
 ├── docker/
 │   └── Dockerfile                  # Builds AWS Emulator from AWS's AL2023 RPM
 ├── assets/
-│   ├── architecture-overview.png   # End-to-end TLA+ + AWS Emulator verification flow
+│   ├── architecture-overview.png   # End-to-end TypeScript + AWS Emulator verification flow
 │   └── order-saga-workflow.png     # 14-state Order Saga diagram
 ├── POST.md
 ├── README.md
@@ -46,7 +42,7 @@ See [`POST.md`](POST.md) for the full walkthrough.
 
 ## Run everything
 
-Prerequisites: **Bun** and **Docker** (running). Local Java is optional (`tests/helpers/tlc.ts` falls back to `eclipse-temurin:21-jre-alpine` in Docker).
+Prerequisites: **Bun** and **Docker** (running). No Java, AWS account, or environment setup is required.
 
 ```bash
 bun run verify
