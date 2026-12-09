@@ -32,7 +32,7 @@ describe("Exhaustive Step Functions verification on AWS Emulator", () => {
     workflow = await provisionOrderWorkflow(clients);
   });
 
-  test("Step 1: Model checker proves invariants across all reachable states", () => {
+  test("Step 1: Model checker proves invariants and weak-fair termination", () => {
     expect(model.distinctStates).toBe(19);
     expect(model.scenarios.length).toBe(6);
   });
@@ -96,6 +96,7 @@ describe("Exhaustive Step Functions verification on AWS Emulator", () => {
       executedPaths,
     });
 
+    expect(attestation.modelCheck.livenessChecked).toEqual(["WeakFairTermination"]);
     expect(attestation.coverage.coveredAslStates).toEqual([...getAslStateNames()]);
     expect(attestation.coverage.stateCoveragePercent).toBe(100);
     expect(attestation.coverage.pathCoveragePercent).toBe(100);

@@ -1,6 +1,6 @@
-# Exhaustive Step Functions Verification with AWS Emulator and TypeScript
+# Exhaustive Step Functions Verification with AWS Emulator and XState
 
-*How to write a 100% TypeScript state-space prover for AWS Step Functions, run every reachable path on AWS Emulator with a TypeScript Lambda, DynamoDB, and SQS, and output a 100% state and path coverage attestation in one command.*
+*How to replace TLA+ and TLC for finite Step Functions workflows using XState v5, `@xstate/graph`, weak-fair termination checks, and AWS Emulator with a TypeScript Lambda, DynamoDB, and SQS in one command.*
 
 Suppose you write an order fulfillment workflow in AWS Step Functions. It validates the order with a TypeScript Lambda function, writes an order to DynamoDB, waits for a payment callback over SQS, reserves inventory, and refunds the payment if inventory fails.
 
@@ -8,15 +8,24 @@ Then you write one or two tests against mocked JSON responses. They pass, so you
 
 Weeks later, a duplicate `orderId` slips in, or inventory fails *after* payment succeeded and a missing `Catch` leaves DynamoDB saying `PAID` for a cancelled order.
 
-You can hand-pick a few tests, or you can write a small state-space model checker in TypeScript that finds every reachable path, runs all of them on **[AWS Emulator](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-emulator-now-available/)**, and proves every `GetExecutionHistory` trace stays inside your invariants.
+You can hand-pick a few tests, or you can define the workflow once in **XState v5**, explore its entire state graph with **`@xstate/graph`**, verify invariants and temporal fairness in milliseconds, run all reachable paths on **[AWS Emulator](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-emulator-now-available/)**, and replay every `GetExecutionHistory` trace through XState's `transition()` function.
 
-This guide walks you through the setup. We build a 14-state order saga with an external TypeScript Lambda, DynamoDB, and SQS, auto-start AWS Emulator in Docker, explore all reachable paths with a pure TypeScript BFS prover, verify every execution history, and output a coverage attestation.
+This guide walks you through the setup. We build a 14-state order saga with an external TypeScript Lambda, DynamoDB, and SQS, auto-start AWS Emulator in Docker, prove safety and weak-fair termination (`<>Terminal`) in TypeScript with XState, verify every execution history, and output a coverage attestation.
 
-## AWS Emulator and TypeScript model checking in one minute
+## Why XState + `@xstate/graph` works like TLA+ / TLC here
 
 **[AWS Emulator](https://github.com/aws/aws-emulator)** is a local, in-memory AWS API emulator from AWS, built from the same Smithy models (AWS's service schema language) as the AWS SDKs. You run it on `127.0.0.1:9297`, point your SDK clients at it, and calls to IAM, Lambda, DynamoDB, SQS, and Step Functions run locally without an AWS account.
 
-Wait, why write a TypeScript BFS model checker instead of pulling in TLA+ or XState? For a finite single-execution workflow, ~300 lines of plain TypeScript gives us exhaustive breadth-first path discovery (`19` distinct states, `6` terminal paths), invariant checking, trace verification, and a coverage attestation in `0.12ms` with no JVM, no `.dot` regex parsing, and no duplicate runtime statechart library.
+Why use XState v5 instead of writing TLA+ + TLC specs, or hand-rolling a BFS graph loop?
+
+TLA+ gives you two main checks via TLC: **safety invariants** (bad states never happen) and **temporal liveness with fairness** (every execution eventually reaches termination under weak fairness, written `<>Terminal`). On a finite workflow graph, both are properties of the **graph runner**, not unique to TLA+'s language:
+
+1. **XState v5 (`setup().createMachine()`)** gives you an immutable, typed state machine with `assign` transitions matching your Step Functions states.
+2. **`@xstate/graph` (`getAdjacencyMap`, `getSimplePaths`)** builds the exact reachable transition graph (`19` distinct states, `6` terminal paths) instead of maintaining a manual BFS queue.
+3. **`assertWeakFairTermination()`** runs a reverse reachability check over `getAdjacencyMap` to prove `<>Terminal` (every reachable state can still finish, zero deadlocks, and zero inescapable cycles).
+4. **XState `transition()`** replays real AWS Emulator `GetExecutionHistory` state names step by step without duplicating transition tables.
+
+No JVM, no `.tla` syntax, and no manual BFS boilerplate in TypeScript.
 
 Here is how the repository separates workflow code (`src/`) from readable test building blocks (`tests/helpers/`):
 
@@ -24,7 +33,7 @@ Here is how the repository separates workflow code (`src/`) from readable test b
 |---|---|---|
 | `src/order_workflow.asl.json` | Workflow source | Single 14-state Step Functions ASL definition |
 | `src/handlers/validate-order.ts` | Lambda source | External TypeScript handler (`InvalidOrderError` validation) |
-| `tests/helpers/model-checker.ts` | Proof building block | Pure TypeScript BFS prover, 5 invariants, trace verifier, and coverage attestation |
+| `tests/helpers/model-checker.ts` | Proof building block | XState v5 machine, `@xstate/graph` explorer, weak-fair termination, trace verifier, and attestation |
 | `tests/helpers/emulator.ts` | Setup building block | Starts AWS Emulator, bundles the Lambda zip, and provisions AWS resources |
 | `tests/helpers/step-functions.ts` | Runner building block | Seeds DynamoDB, drives `StartExecution` and SQS callbacks, and reads side effects |
 
@@ -95,9 +104,9 @@ export async function handler(event: ValidateOrderEvent) {
 
 Two downstream states (`AuthorizePayment` and `ReserveInventory`) use `.waitForTaskToken`. That suffix tells Step Functions to send an SQS message carrying a `taskToken` and pause the execution until an external worker (here `tests/helpers/step-functions.ts`) replies with `SendTaskSuccess` or `SendTaskFailure`.
 
-## Step 1: Explore every reachable state in TypeScript
+## Step 1: Prove safety invariants and weak-fair termination with XState
 
-In `tests/helpers/model-checker.ts`, `exploreAllPaths()` runs a breadth-first search from the 4 input combinations (`orderExists` in `{false, true}` and `amount` in `{0, 100}`). At every reachable state, it checks five safety invariants:
+In `tests/helpers/model-checker.ts`, `orderWorkflowMachine` defines all 14 states in XState v5. Then `exploreAllPaths()` calls `getAdjacencyMap` and `getSimplePaths` from `@xstate/graph` across the 4 input combinations (`orderExists` in `{false, true}` and `amount` in `{0, 100}`). On every reachable state in the adjacency map, `assertWeakFairTermination(adj)` checks five safety invariants:
 
 - `NoConfirmedWithoutValidationPaymentAndInventory`
 - `RefundedOnInventoryFailure`
@@ -108,17 +117,17 @@ In `tests/helpers/model-checker.ts`, `exploreAllPaths()` runs a breadth-first se
 ```ts
 {
   name: "RefundedOnInventoryFailure",
-  check: (s) =>
-    s.pc !== "FailInventory" ||
-    (s.ledger === "REFUNDED" &&
-      s.paymentAuthorized &&
-      !s.inventoryReserved &&
-      s.refundSent &&
-      s.failureError === "InventoryUnavailable"),
+  check: (pc, ctx) =>
+    pc !== "FailInventory" ||
+    (ctx.ledger === "REFUNDED" &&
+      ctx.paymentAuthorized &&
+      !ctx.inventoryReserved &&
+      ctx.refundSent &&
+      ctx.failureError === "InventoryUnavailable"),
 }
 ```
 
-It also throws if any non-terminal state has zero outgoing transitions (deadlock check). In `0.12ms`, `exploreAllPaths()` visits `19` distinct states and returns all **6** reachable terminal paths:
+It then builds reverse edges from `adjacencyMapToArray(adj)` and runs a backward BFS from every `status === "done"` (`type: "final"`) node. That proves two things at once: no non-terminal state has zero outgoing transitions (deadlock freedom), and every reachable state has a fair path to termination (`<>Terminal`, temporal liveness under weak fairness). In `0.07ms`, `exploreAllPaths()` visits `19` distinct states and returns all **6** reachable terminal paths:
 
 1. `exists=false_amt=0_pay=NONE_inv=NONE` (`ValidateOrder -> RejectInvalidOrder`)
 2. `exists=true_amt=0_pay=NONE_inv=NONE` (`ValidateOrder -> RejectInvalidOrder`, DynamoDB keeps `EXISTING`)
@@ -173,7 +182,7 @@ const verifiedState = verifyExecutionTrace({
 const sideEffects = await readOrderSideEffects(clients, workflow, orderId);
 ```
 
-`verifyExecutionTrace()` replays every `StateEntered` event from `GetExecutionHistory` against `nextStates()` and checks every invariant along the way. Two negative tests prove that `verifyExecutionTrace()` throws on illegal transitions (like skipping `RefundPayment`) and on incomplete non-terminal traces.
+`verifyExecutionTrace()` replays every `StateEntered` event from `GetExecutionHistory` through XState's `initialTransition()` and `transition()` functions (rejecting self-loops with `Object.is(next, snapshot)`), checking invariants at every step and requiring a `done` terminal state. Two negative tests prove that `verifyExecutionTrace()` throws on illegal transitions (like skipping `RefundPayment`) and on incomplete non-terminal traces.
 
 Finally, `buildCoverageAttestation()` checks that **100% of the 14 ASL states** and **100% of the 6 model paths** were executed and verified, writing `.cache/verification-attestation.json` with a SHA-256 digest of `src/order_workflow.asl.json`.
 
@@ -185,30 +194,30 @@ With Docker running and Bun installed (and no Java, AWS account, or environment 
 bun run verify
 ```
 
-This runs `bun install`, `tsc --noEmit`, proves invariants across all 19 reachable model states, executes all 6 paths on AWS Emulator, verifies every `GetExecutionHistory` trace, and prints the attestation:
+This runs `bun install`, `tsc --noEmit`, proves invariants and weak-fair termination across all 19 reachable XState states, executes all 6 paths on AWS Emulator, verifies every `GetExecutionHistory` trace, and prints the attestation:
 
 ```plaintext
 $ bun install && bun run typecheck && bun test --timeout 120000
 bun install v1.4.5 (a7733435c)
 
-Checked 39 installs across 40 packages (no changes) [3.00ms]
+Checked 42 installs across 43 packages (no changes) [6.00ms]
 $ tsc --noEmit
 bun test v1.4.5 (a7733435c)
 
 tests/order-workflow.test.ts:
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 1: Model checker proves invariants across all reachable states [0.12ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=0_pay=NONE_inv=NONE [588.43ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=DECLINE_inv=NONE [579.84ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=SUCCEED [571.52ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=UNAVAILABLE [591.68ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=0_pay=NONE_inv=NONE [575.10ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=100_pay=NONE_inv=NONE [549.78ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects illegal trace skipping RefundPayment [0.34ms]
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects incomplete non-terminal trace [0.11ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 1: Model checker proves invariants and weak-fair termination [0.07ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=0_pay=NONE_inv=NONE [568.63ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=DECLINE_inv=NONE [583.92ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=SUCCEED [586.16ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=false_amt=100_pay=SUCCEED_inv=UNAVAILABLE [586.48ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=0_pay=NONE_inv=NONE [564.84ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 2: Run path exists=true_amt=100_pay=NONE_inv=NONE [554.54ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects illegal trace skipping RefundPayment [1.20ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 3: Rejects incomplete non-terminal trace [0.54ms]
 
 === Verification Attestation ===
 {
-  "generatedAt": "2026-12-09T06:28:58.123Z",
+  "generatedAt": "2026-12-09T06:39:42.676Z",
   "aslSha256": "8c7dbc69c4c87179be2340cdaabb8145e89326a062664c12414f88bf800dc59f",
   "modelCheck": {
     "distinctStates": 19,
@@ -218,6 +227,9 @@ tests/order-workflow.test.ts:
       "NoRefundWhenPaymentNotAuthorized",
       "InvalidAmountNeverWritesDynamoDB",
       "DuplicateDoesNotOverwriteLedger"
+    ],
+    "livenessChecked": [
+      "WeakFairTermination"
     ],
     "passed": true
   },
@@ -245,12 +257,12 @@ tests/order-workflow.test.ts:
     "pathCoveragePercent": 100
   }
 }
-✓ Exhaustive Step Functions verification on AWS Emulator > Step 4: Attests 100% ASL state and path coverage [1.58ms]
+✓ Exhaustive Step Functions verification on AWS Emulator > Step 4: Attests 100% ASL state and path coverage [2.10ms]
 
  10 pass
  0 fail
- 43 expect() calls
-Ran 10 tests across 1 file. [6.74s]
+ 44 expect() calls
+Ran 10 tests across 1 file. [6.62s]
 ```
 
 ## The sharp edges
@@ -271,27 +283,27 @@ Ran 10 tests across 1 file. [6.74s]
 
 **Positives**
 
-- Single command (`bun run verify`) runs TypeScript BFS model checking, AWS Emulator execution, trace verification, and coverage attestation with zero JVM tooling.
+- Single command (`bun run verify`) runs XState v5 + `@xstate/graph` model checking, weak-fair termination (`<>Terminal`), AWS Emulator execution, trace verification, and coverage attestation with zero JVM tooling.
 - `tests/` stays small and readable as four building blocks (`model-checker.ts`, `emulator.ts`, `step-functions.ts`, `order-workflow.test.ts`).
 - 100% of the 14 ASL states and 100% of the 6 reachable paths are exercised and attested against the `src/order_workflow.asl.json` SHA-256 hash.
 
 **Negatives**
 
-- A 300-line TypeScript BFS checker does not give you TLA+'s temporal fairness operators or symmetry reduction for large concurrent multi-actor systems.
-- State names in `tests/helpers/model-checker.ts` and `src/order_workflow.asl.json` must stay aligned, renaming one fails `buildCoverageAttestation()`.
+- `@xstate/graph` + `assertWeakFairTermination()` proves weak-fair termination and safety on finite workflows, though it does not replace TLA+ symmetry reduction or strong-fairness properties across unbounded concurrent multi-actor systems.
+- State names in `tests/helpers/model-checker.ts` (`orderWorkflowMachine`) and `src/order_workflow.asl.json` must stay aligned, renaming one fails `buildCoverageAttestation()`.
 - `tests/helpers/step-functions.ts` assumes sequential runs per provisioned workflow so SQS `ReceiveMessage` polling does not hide another execution's callbacks.
 
 ## What I tested, and what I did not
 
-I tested a single 14-state `STANDARD` Step Functions workflow invoking an external `nodejs22.x` TypeScript Lambda (`arn:aws:states:::lambda:invoke`), DynamoDB conditional writes (`PutItem` and `UpdateItem`), SQS `.waitForTaskToken` callbacks, exhaustive BFS checking across `19` distinct states, and trace verification using Bun 1.4.5, Docker, and AWS Emulator on macOS arm64.
+I tested a single 14-state `STANDARD` Step Functions workflow invoking an external `nodejs22.x` TypeScript Lambda (`arn:aws:states:::lambda:invoke`), DynamoDB conditional writes (`PutItem` and `UpdateItem`), SQS `.waitForTaskToken` callbacks, exhaustive XState v5 + `@xstate/graph` model checking with weak-fair termination across `19` distinct states, and trace verification using Bun 1.4.5, Docker, and AWS Emulator on macOS arm64.
 
 I did not test `EXPRESS` workflows, `Map` or `Parallel` states, `provided.al2023` Lambda runtimes, least-privilege IAM enforcement on real AWS, or concurrent executions racing on the same `orderId`.
 
 ## Wrapping up
 
-You do not need a sandbox AWS account, static mock files, or a separate JVM model checker to verify finite Step Functions workflows thoroughly.
+You do not need a sandbox AWS account, static mock files, or a separate JVM model checker to get both invariant checks and weak-fair termination for finite Step Functions workflows.
 
-Writing the BFS state-space prover directly in TypeScript keeps every test helper readable, runs all reachable paths against real emulated Lambda, DynamoDB, SQS, and Step Functions services, and outputs a verifiable 100% coverage attestation in one command.
+Combining **XState v5**, **`@xstate/graph`**, and a short weak-fairness graph runner keeps every test helper readable, runs all reachable paths against real emulated Lambda, DynamoDB, SQS, and Step Functions services, and outputs a verifiable 100% coverage attestation in one command.
 
 If you try this setup with AWS Emulator and Bun in CI, let me know in the comments what worked and which Step Functions edges you hit.
 

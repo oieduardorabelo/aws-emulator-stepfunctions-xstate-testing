@@ -15,7 +15,9 @@
     "@aws-sdk/client-sfn": "^3.700.0",
     "@aws-sdk/client-sqs": "^3.700.0",
     "@smithy/node-http-handler": "^4.0.0",
-    "fflate": "^0.8.2"
+    "@xstate/graph": "^3.0.4",
+    "fflate": "^0.8.4",
+    "xstate": "^5.33.5"
   },
   "devDependencies": {
     "@types/bun": "latest",
