@@ -8,24 +8,26 @@ See [`POST.md`](POST.md) for the full walkthrough.
 
 ## How the 4 building blocks work
 
-1. **Prove safety and weak-fair termination (`tests/helpers/model-checker.ts`):** `@xstate/graph` (`getAdjacencyMap` + `getSimplePaths`) builds the state graph across all `19` distinct reachable states, checks 5 safety invariants, proves weak-fair termination (`<>Terminal`, no deadlocks or inescapable cycles), and extracts all `6` terminal paths.
+1. **Compile ASL to XState and prove liveness (`tests/helpers/model-checker.ts`):** Compiles `src/order_workflow.asl.json` directly into an XState v5 machine (`StartAt`, `Next`, `Catch`), attaches domain task contracts (`TASK_ORACLE`) from `src/domain/order-contract.ts`, uses `@xstate/graph` (`getAdjacencyMap` + `getSimplePaths`) across `19` distinct reachable states, checks 5 safety invariants + weak-fair termination (`<>Terminal`), and extracts all `6` terminal paths.
 2. **Drive AWS Emulator (`tests/helpers/emulator.ts`, `tests/helpers/step-functions.ts`):** Starts `aws-emulator` in Docker, bundles `src/handlers/validate-order.ts` into a `nodejs22.x` Lambda, provisions DynamoDB and SQS, and runs every path end-to-end.
 3. **Replay `GetExecutionHistory` (`tests/helpers/model-checker.ts`):** Feeds the real Step Functions `StateEntered` events into XState's pure `transition()` function, asserting legal state transitions, safety invariants, and terminal completion.
 4. **Emit coverage attestation (`.cache/verification-attestation.json`):** Asserts `100%` ASL state coverage (`14/14` states) and `100%` path coverage (`6/6` paths) with weak-fair termination and a SHA-256 digest of `src/order_workflow.asl.json`.
 
 ## Layout
 
-`src/` holds your Step Functions workflow and Lambda handler, while `tests/` holds the readable verification building blocks.
+`src/` holds your Step Functions workflow, shared domain contract, and Lambda handler, while `tests/` holds the readable verification building blocks.
 
 ```plaintext
 .
 ├── src/
+│   ├── domain/
+│   │   └── order-contract.ts       # Order statuses, workflow errors & validation contract
 │   ├── handlers/
 │   │   └── validate-order.ts       # External TypeScript Lambda handler
 │   └── order_workflow.asl.json     # Single 14-state Step Functions ASL definition
 ├── tests/
 │   ├── helpers/
-│   │   ├── model-checker.ts        # XState v5 + @xstate/graph prover, liveness check & trace verifier
+│   │   ├── model-checker.ts        # Compiles ASL -> XState v5, @xstate/graph prover & trace verifier
 │   │   ├── emulator.ts             # Starts AWS Emulator, bundles Lambda & provisions AWS resources
 │   │   └── step-functions.ts       # Focused Step Functions & SQS callback building blocks
 │   └── order-workflow.test.ts      # 4-step exhaustive test suite

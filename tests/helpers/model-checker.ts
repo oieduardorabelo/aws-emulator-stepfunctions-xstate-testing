@@ -2,177 +2,198 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { type AdjacencyMap, adjacencyMapToArray, getAdjacencyMap, getSimplePaths, serializeSnapshot } from "@xstate/graph";
-import { type SnapshotFrom, assign, initialTransition, setup, transition } from "xstate";
+import { type SnapshotFrom, assign, createMachine, initialTransition, transition } from "xstate";
+import {
+  isValidOrderAmount,
+  ORDER_STATUS,
+  type OrderLedgerState,
+  WORKFLOW_ERROR,
+  type WorkflowFailureError,
+} from "../../src/domain/order-contract.ts";
 
 const ROOT_DIR = resolve(import.meta.dir, "../..");
 const ASL_PATH = join(ROOT_DIR, "src", "order_workflow.asl.json");
 const ATTESTATION_PATH = join(ROOT_DIR, ".cache", "verification-attestation.json");
 
-export type StateName =
-  | "ValidateOrder"
-  | "RejectInvalidOrder"
-  | "RecordOrder"
-  | "RejectDuplicate"
-  | "AuthorizePayment"
-  | "MarkPaid"
-  | "MarkPaymentFailed"
-  | "FailPayment"
-  | "ReserveInventory"
-  | "MarkConfirmed"
-  | "OrderSucceeded"
-  | "RefundPayment"
-  | "MarkRefunded"
-  | "FailInventory";
+interface AslCatchRule {
+  readonly ErrorEquals: readonly string[];
+  readonly Next: string;
+}
 
-export type LedgerStatus =
-  | "NONE"
-  | "EXISTING"
-  | "PENDING"
-  | "PAID"
-  | "CONFIRMED"
-  | "REFUNDED"
-  | "FAILED";
+interface AslStateDef {
+  readonly Type: "Task" | "Fail" | "Succeed" | "Pass" | "Choice" | "Wait";
+  readonly Next?: string;
+  readonly End?: boolean;
+  readonly Error?: string;
+  readonly Catch?: readonly AslCatchRule[];
+}
 
-export type FailureError =
-  | "NONE"
-  | "InvalidOrder"
-  | "DuplicateOrder"
-  | "PaymentDeclined"
-  | "InventoryUnavailable";
+interface AslDefinition {
+  readonly StartAt: string;
+  readonly States: Record<string, AslStateDef>;
+}
+
+const ASL_DEFINITION = JSON.parse(readFileSync(ASL_PATH, "utf-8")) as AslDefinition;
 
 export interface OrderContext {
   readonly orderExists: boolean;
   readonly amount: number;
   readonly validated: boolean;
-  readonly ledger: LedgerStatus;
+  readonly ledger: OrderLedgerState;
   readonly paymentAuthorized: boolean;
   readonly inventoryReserved: boolean;
   readonly refundSent: boolean;
-  readonly failureError: FailureError;
+  readonly failureError: WorkflowFailureError;
 }
 
 export type OrderEvent =
-  | { readonly type: "VALIDATE_OK" }
-  | { readonly type: "VALIDATE_INVALID" }
-  | { readonly type: "RECORD_OK" }
-  | { readonly type: "RECORD_DUPLICATE" }
-  | { readonly type: "PAYMENT_SUCCEEDED" }
-  | { readonly type: "PAYMENT_DECLINED" }
-  | { readonly type: "LEDGER_PAID" }
-  | { readonly type: "LEDGER_PAYMENT_FAILED" }
-  | { readonly type: "INVENTORY_SUCCEEDED" }
-  | { readonly type: "INVENTORY_UNAVAILABLE" }
-  | { readonly type: "LEDGER_CONFIRMED" }
-  | { readonly type: "REFUND_DISPATCHED" }
-  | { readonly type: "LEDGER_REFUNDED" };
+  | { readonly type: "NEXT" }
+  | { readonly type: `CATCH:${string}` };
 
-const ALL_EVENTS: readonly OrderEvent[] = [
-  { type: "VALIDATE_OK" },
-  { type: "VALIDATE_INVALID" },
-  { type: "RECORD_OK" },
-  { type: "RECORD_DUPLICATE" },
-  { type: "PAYMENT_SUCCEEDED" },
-  { type: "PAYMENT_DECLINED" },
-  { type: "LEDGER_PAID" },
-  { type: "LEDGER_PAYMENT_FAILED" },
-  { type: "INVENTORY_SUCCEEDED" },
-  { type: "INVENTORY_UNAVAILABLE" },
-  { type: "LEDGER_CONFIRMED" },
-  { type: "REFUND_DISPATCHED" },
-  { type: "LEDGER_REFUNDED" },
-];
+interface BranchOracle {
+  readonly guard?: (ctx: Readonly<OrderContext>) => boolean;
+  readonly assign?: Partial<OrderContext>;
+}
 
-export const orderWorkflowMachine = setup({
-  types: {
-    context: {} as OrderContext,
-    events: {} as OrderEvent,
-    input: {} as { readonly orderExists: boolean; readonly amount: number },
-  },
-  guards: {
-    isValidAmount: ({ context }) => context.amount > 0,
-    isInvalidAmount: ({ context }) => context.amount <= 0,
-    isNewOrder: ({ context }) => !context.orderExists,
-    isExistingOrder: ({ context }) => context.orderExists,
-  },
-}).createMachine({
-  id: "OrderWorkflow",
-  initial: "ValidateOrder",
-  context: ({ input }) => ({
-    orderExists: input.orderExists,
-    amount: input.amount,
-    validated: false,
-    ledger: input.orderExists ? "EXISTING" : "NONE",
-    paymentAuthorized: false,
-    inventoryReserved: false,
-    refundSent: false,
-    failureError: "NONE",
-  }),
-  states: {
-    ValidateOrder: {
-      on: {
-        VALIDATE_OK: { target: "RecordOrder", guard: "isValidAmount", actions: assign({ validated: true }) },
-        VALIDATE_INVALID: {
-          target: "RejectInvalidOrder",
-          guard: "isInvalidAmount",
-          actions: assign({ failureError: "InvalidOrder" }),
-        },
-      },
-    },
-    RejectInvalidOrder: { type: "final" },
-    RecordOrder: {
-      on: {
-        RECORD_OK: { target: "AuthorizePayment", guard: "isNewOrder", actions: assign({ ledger: "PENDING" }) },
-        RECORD_DUPLICATE: {
-          target: "RejectDuplicate",
-          guard: "isExistingOrder",
-          actions: assign({ failureError: "DuplicateOrder" }),
-        },
-      },
-    },
-    RejectDuplicate: { type: "final" },
-    AuthorizePayment: {
-      on: {
-        PAYMENT_SUCCEEDED: { target: "MarkPaid", actions: assign({ paymentAuthorized: true }) },
-        PAYMENT_DECLINED: "MarkPaymentFailed",
-      },
-    },
-    MarkPaid: {
-      on: { LEDGER_PAID: { target: "ReserveInventory", actions: assign({ ledger: "PAID" }) } },
-    },
-    MarkPaymentFailed: {
-      on: {
-        LEDGER_PAYMENT_FAILED: {
-          target: "FailPayment",
-          actions: assign({ ledger: "FAILED", failureError: "PaymentDeclined" }),
-        },
-      },
-    },
-    FailPayment: { type: "final" },
-    ReserveInventory: {
-      on: {
-        INVENTORY_SUCCEEDED: { target: "MarkConfirmed", actions: assign({ inventoryReserved: true }) },
-        INVENTORY_UNAVAILABLE: "RefundPayment",
-      },
-    },
-    MarkConfirmed: {
-      on: { LEDGER_CONFIRMED: { target: "OrderSucceeded", actions: assign({ ledger: "CONFIRMED" }) } },
-    },
-    OrderSucceeded: { type: "final" },
-    RefundPayment: {
-      on: { REFUND_DISPATCHED: { target: "MarkRefunded", actions: assign({ refundSent: true }) } },
-    },
-    MarkRefunded: {
-      on: {
-        LEDGER_REFUNDED: {
-          target: "FailInventory",
-          actions: assign({ ledger: "REFUNDED", failureError: "InventoryUnavailable" }),
-        },
-      },
-    },
-    FailInventory: { type: "final" },
-  },
-});
+interface StateOracle {
+  readonly next?: BranchOracle;
+  readonly catches?: Readonly<Record<string, BranchOracle>>;
+}
 
+/**
+ * Independent test oracle mapping ASL task transitions to abstract domain effects and input guards.
+ * State names and transition targets are NEVER hardcoded here: they come from `src/order_workflow.asl.json`.
+ */
+const TASK_ORACLE: Readonly<Record<string, StateOracle>> = {
+  ValidateOrder: {
+    next: {
+      guard: (ctx) => isValidOrderAmount(ctx.amount),
+      assign: { validated: true },
+    },
+    catches: {
+      [WORKFLOW_ERROR.INVALID_ORDER_CAUSE]: {
+        guard: (ctx) => !isValidOrderAmount(ctx.amount),
+        assign: { failureError: WORKFLOW_ERROR.INVALID_ORDER },
+      },
+    },
+  },
+  RecordOrder: {
+    next: {
+      guard: (ctx) => !ctx.orderExists,
+      assign: { ledger: ORDER_STATUS.PENDING },
+    },
+    catches: {
+      [WORKFLOW_ERROR.CONDITIONAL_CHECK_FAILED]: {
+        guard: (ctx) => ctx.orderExists,
+        assign: { failureError: WORKFLOW_ERROR.DUPLICATE_ORDER },
+      },
+    },
+  },
+  AuthorizePayment: {
+    next: { assign: { paymentAuthorized: true } },
+    catches: { [WORKFLOW_ERROR.PAYMENT_DECLINED]: {} },
+  },
+  MarkPaid: {
+    next: { assign: { ledger: ORDER_STATUS.PAID } },
+  },
+  MarkPaymentFailed: {
+    next: { assign: { ledger: ORDER_STATUS.FAILED, failureError: WORKFLOW_ERROR.PAYMENT_DECLINED } },
+  },
+  ReserveInventory: {
+    next: { assign: { inventoryReserved: true } },
+    catches: { [WORKFLOW_ERROR.INVENTORY_UNAVAILABLE]: {} },
+  },
+  MarkConfirmed: {
+    next: { assign: { ledger: ORDER_STATUS.CONFIRMED } },
+  },
+  RefundPayment: {
+    next: { assign: { refundSent: true } },
+  },
+  MarkRefunded: {
+    next: { assign: { ledger: ORDER_STATUS.REFUNDED, failureError: WORKFLOW_ERROR.INVENTORY_UNAVAILABLE } },
+  },
+};
+
+function collectEventsFromAsl(asl: AslDefinition): readonly OrderEvent[] {
+  const catchErrors = new Set<string>();
+  for (const def of Object.values(asl.States)) {
+    for (const rule of def.Catch ?? []) {
+      const err = rule.ErrorEquals[0];
+      if (err) catchErrors.add(err);
+    }
+  }
+  return [{ type: "NEXT" }, ...[...catchErrors].sort().map((err) => ({ type: `CATCH:${err}` as const }))];
+}
+
+function toXStateTransition(target: string, rule: BranchOracle | undefined) {
+  const config: {
+    target: string;
+    guard?: ({ context }: { context: OrderContext }) => boolean;
+    actions?: ReturnType<typeof assign<OrderContext, OrderEvent, undefined, OrderEvent, never>>;
+  } = { target };
+
+  if (rule?.guard) {
+    const predicate = rule.guard;
+    config.guard = ({ context }) => predicate(context);
+  }
+  if (rule?.assign) {
+    const patch = rule.assign;
+    config.actions = assign(({ context }) => ({ ...context, ...patch }));
+  }
+  return config;
+}
+
+function buildMachineFromAsl(asl: AslDefinition) {
+  const states: Record<string, unknown> = {};
+
+  for (const [stateName, def] of Object.entries(asl.States)) {
+    if (def.Type === "Fail" || def.Type === "Succeed" || def.End) {
+      states[stateName] = { type: "final" };
+      continue;
+    }
+
+    const oracle = TASK_ORACLE[stateName];
+    if (!oracle) {
+      throw new Error(`Missing TASK_ORACLE entry for non-terminal ASL state "${stateName}"`);
+    }
+
+    const on: Record<string, unknown> = {};
+    if (def.Next) {
+      on["NEXT"] = toXStateTransition(def.Next, oracle.next);
+    }
+    for (const catchRule of def.Catch ?? []) {
+      const errorName = catchRule.ErrorEquals[0];
+      if (!errorName) continue;
+      on[`CATCH:${errorName}`] = toXStateTransition(catchRule.Next, oracle.catches?.[errorName]);
+    }
+
+    states[stateName] = { on };
+  }
+
+  return createMachine({
+    id: "OrderWorkflow",
+    types: {} as {
+      context: OrderContext;
+      events: OrderEvent;
+      input: { readonly orderExists: boolean; readonly amount: number };
+    },
+    initial: asl.StartAt,
+    context: ({ input }) => ({
+      orderExists: input.orderExists,
+      amount: input.amount,
+      validated: false,
+      ledger: input.orderExists ? "EXISTING" : "NONE",
+      paymentAuthorized: false,
+      inventoryReserved: false,
+      refundSent: false,
+      failureError: "NONE",
+    }),
+    states: states as Record<string, never>,
+  });
+}
+
+const ALL_EVENTS = collectEventsFromAsl(ASL_DEFINITION);
+export const orderWorkflowMachine = buildMachineFromAsl(ASL_DEFINITION);
 export type OrderSnapshot = SnapshotFrom<typeof orderWorkflowMachine>;
 
 export interface ScenarioPath {
@@ -181,32 +202,36 @@ export interface ScenarioPath {
   readonly amount: number;
   readonly paymentOutcome: "SUCCEED" | "DECLINE" | null;
   readonly inventoryOutcome: "SUCCEED" | "UNAVAILABLE" | null;
-  readonly expectedStates: readonly StateName[];
+  readonly expectedStates: readonly string[];
   readonly expectedTerminalStatus: "SUCCEEDED" | "FAILED";
-  readonly expectedLedger: LedgerStatus;
-  readonly expectedError: FailureError;
+  readonly expectedLedger: OrderLedgerState;
+  readonly expectedError: WorkflowFailureError;
   readonly expectedRefundSent: boolean;
 }
 
 const INVARIANTS: ReadonlyArray<{
   readonly name: string;
-  readonly check: (pc: StateName, ctx: Readonly<OrderContext>) => boolean;
+  readonly check: (pc: string, ctx: Readonly<OrderContext>) => boolean;
 }> = [
   {
     name: "NoConfirmedWithoutValidationPaymentAndInventory",
     check: (pc, ctx) =>
       pc !== "OrderSucceeded" ||
-      (ctx.validated && ctx.ledger === "CONFIRMED" && ctx.paymentAuthorized && ctx.inventoryReserved && !ctx.refundSent),
+      (ctx.validated &&
+        ctx.ledger === ORDER_STATUS.CONFIRMED &&
+        ctx.paymentAuthorized &&
+        ctx.inventoryReserved &&
+        !ctx.refundSent),
   },
   {
     name: "RefundedOnInventoryFailure",
     check: (pc, ctx) =>
       pc !== "FailInventory" ||
-      (ctx.ledger === "REFUNDED" &&
+      (ctx.ledger === ORDER_STATUS.REFUNDED &&
         ctx.paymentAuthorized &&
         !ctx.inventoryReserved &&
         ctx.refundSent &&
-        ctx.failureError === "InventoryUnavailable"),
+        ctx.failureError === WORKFLOW_ERROR.INVENTORY_UNAVAILABLE),
   },
   {
     name: "NoRefundWhenPaymentNotAuthorized",
@@ -225,7 +250,7 @@ const INVARIANTS: ReadonlyArray<{
 ];
 
 function assertInvariants(snapshot: OrderSnapshot): void {
-  const pc = snapshot.value as StateName;
+  const pc = String(snapshot.value);
   for (const inv of INVARIANTS) {
     if (!inv.check(pc, snapshot.context)) {
       throw new Error(`State "${pc}" violated invariant "${inv.name}"`);
@@ -300,18 +325,24 @@ export function exploreAllPaths(): {
       });
 
       for (const path of paths) {
-        const states: StateName[] = path.steps.map((s) => s.state.value as StateName);
+        const states = path.steps.map((s) => String(s.state.value));
         const ctx = path.state.context;
-        const paymentOutcome = states.includes("MarkPaid")
-          ? "SUCCEED"
-          : states.includes("MarkPaymentFailed")
-            ? "DECLINE"
-            : null;
-        const inventoryOutcome = states.includes("MarkConfirmed")
-          ? "SUCCEED"
-          : states.includes("RefundPayment")
-            ? "UNAVAILABLE"
-            : null;
+        let paymentOutcome: ScenarioPath["paymentOutcome"] = null;
+        let inventoryOutcome: ScenarioPath["inventoryOutcome"] = null;
+
+        for (let i = 1; i < path.steps.length; i++) {
+          const fromState = String(path.steps[i - 1]!.state.value);
+          const eventType = path.steps[i]!.event.type;
+          if (fromState === "AuthorizePayment") {
+            paymentOutcome = eventType === "NEXT" ? "SUCCEED" : "DECLINE";
+          } else if (fromState === "ReserveInventory") {
+            inventoryOutcome = eventType === "NEXT" ? "SUCCEED" : "UNAVAILABLE";
+          }
+        }
+
+        const terminalName = String(path.state.value);
+        const terminalDef = ASL_DEFINITION.States[terminalName];
+        const expectedTerminalStatus = terminalDef?.Type === "Succeed" ? "SUCCEEDED" : "FAILED";
 
         scenarios.push({
           name: `exists=${ctx.orderExists}_amt=${ctx.amount}_pay=${paymentOutcome ?? "NONE"}_inv=${inventoryOutcome ?? "NONE"}`,
@@ -320,7 +351,7 @@ export function exploreAllPaths(): {
           paymentOutcome,
           inventoryOutcome,
           expectedStates: states,
-          expectedTerminalStatus: path.state.value === "OrderSucceeded" ? "SUCCEEDED" : "FAILED",
+          expectedTerminalStatus,
           expectedLedger: ctx.ledger,
           expectedError: ctx.failureError,
           expectedRefundSent: ctx.refundSent,
@@ -329,47 +360,20 @@ export function exploreAllPaths(): {
     }
   }
 
-  return {
-    distinctStates,
-    scenarios: scenarios.sort((a, b) => a.name.localeCompare(b.name)),
-  };
+  return { distinctStates, scenarios };
 }
 
-function inferEvent(from: StateName, to: StateName): OrderEvent | null {
-  switch (from) {
-    case "ValidateOrder":
-      if (to === "RecordOrder") return { type: "VALIDATE_OK" };
-      if (to === "RejectInvalidOrder") return { type: "VALIDATE_INVALID" };
-      return null;
-    case "RecordOrder":
-      if (to === "AuthorizePayment") return { type: "RECORD_OK" };
-      if (to === "RejectDuplicate") return { type: "RECORD_DUPLICATE" };
-      return null;
-    case "AuthorizePayment":
-      if (to === "MarkPaid") return { type: "PAYMENT_SUCCEEDED" };
-      if (to === "MarkPaymentFailed") return { type: "PAYMENT_DECLINED" };
-      return null;
-    case "MarkPaid":
-      return to === "ReserveInventory" ? { type: "LEDGER_PAID" } : null;
-    case "MarkPaymentFailed":
-      return to === "FailPayment" ? { type: "LEDGER_PAYMENT_FAILED" } : null;
-    case "ReserveInventory":
-      if (to === "MarkConfirmed") return { type: "INVENTORY_SUCCEEDED" };
-      if (to === "RefundPayment") return { type: "INVENTORY_UNAVAILABLE" };
-      return null;
-    case "MarkConfirmed":
-      return to === "OrderSucceeded" ? { type: "LEDGER_CONFIRMED" } : null;
-    case "RefundPayment":
-      return to === "MarkRefunded" ? { type: "REFUND_DISPATCHED" } : null;
-    case "MarkRefunded":
-      return to === "FailInventory" ? { type: "LEDGER_REFUNDED" } : null;
-    case "RejectInvalidOrder":
-    case "RejectDuplicate":
-    case "FailPayment":
-    case "OrderSucceeded":
-    case "FailInventory":
-      return null;
+function inferAslEvent(from: string, to: string): OrderEvent | null {
+  const def = ASL_DEFINITION.States[from];
+  if (!def) return null;
+  if (def.Next === to) return { type: "NEXT" };
+  for (const catchRule of def.Catch ?? []) {
+    const err = catchRule.ErrorEquals[0];
+    if (err && catchRule.Next === to) {
+      return { type: `CATCH:${err}` };
+    }
   }
+  return null;
 }
 
 export function verifyExecutionTrace(input: {
@@ -388,9 +392,9 @@ export function verifyExecutionTrace(input: {
   }
 
   for (let i = 0; i < input.states.length - 1; i++) {
-    const from = input.states[i] as StateName;
-    const to = input.states[i + 1] as StateName;
-    const event = inferEvent(from, to);
+    const from = input.states[i]!;
+    const to = input.states[i + 1]!;
+    const event = inferAslEvent(from, to);
     if (!event) {
       throw new Error(`Illegal transition "${from}" -> "${to}"`);
     }
@@ -411,8 +415,7 @@ export function verifyExecutionTrace(input: {
 }
 
 export function getAslStateNames(): readonly string[] {
-  const asl = JSON.parse(readFileSync(ASL_PATH, "utf-8")) as { States: Record<string, unknown> };
-  return Object.keys(asl.States).sort();
+  return Object.keys(ASL_DEFINITION.States).sort();
 }
 
 export function buildCoverageAttestation(input: {

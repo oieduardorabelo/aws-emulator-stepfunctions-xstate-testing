@@ -1,21 +1,13 @@
-export interface ValidateOrderEvent {
-  readonly orderId: string;
-  readonly amount: number;
-}
+import {
+  assertValidOrderEvent,
+  InvalidOrderError,
+  type ValidateOrderEvent,
+  type ValidateOrderResult,
+} from "../domain/order-contract.ts";
 
-export class InvalidOrderError extends Error {
-  public constructor(message: string) {
-    super(message);
-    this.name = "InvalidOrderError";
-  }
-}
+export { InvalidOrderError, type ValidateOrderEvent, type ValidateOrderResult };
 
-export async function handler(
-  event: ValidateOrderEvent,
-): Promise<{ readonly valid: true; readonly orderId: string }> {
-  if (!event.orderId || event.amount <= 0) {
-    throw new InvalidOrderError("Order amount must be greater than zero.");
-  }
-
+export async function handler(event: ValidateOrderEvent): Promise<ValidateOrderResult> {
+  assertValidOrderEvent(event);
   return { valid: true, orderId: event.orderId };
 }

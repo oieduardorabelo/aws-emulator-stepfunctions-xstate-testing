@@ -8,7 +8,7 @@ Then you write one or two tests against mocked JSON responses. They pass, so you
 
 Weeks later, a duplicate `orderId` slips in, or inventory fails *after* payment succeeded and a missing `Catch` leaves DynamoDB saying `PAID` for a cancelled order.
 
-You can hand-pick a few tests, or you can define the workflow once in **XState v5**, explore its entire state graph with **`@xstate/graph`**, verify invariants and temporal fairness in milliseconds, run all reachable paths on **[AWS Emulator](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-emulator-now-available/)**, and replay every `GetExecutionHistory` trace through XState's `transition()` function.
+You can hand-pick a few tests, or you can compile your real ASL file straight into **XState v5**, explore its entire state graph with **`@xstate/graph`**, verify invariants and temporal fairness in milliseconds, run all reachable paths on **[AWS Emulator](https://aws.amazon.com/about-aws/whats-new/2026/11/aws-emulator-now-available/)**, and replay every `GetExecutionHistory` trace through XState's `transition()` function.
 
 This guide walks you through the setup. We build a 14-state order saga with an external TypeScript Lambda, DynamoDB, and SQS, auto-start AWS Emulator in Docker, prove safety and weak-fair termination (`<>Terminal`) in TypeScript with XState, verify every execution history, and output a coverage attestation.
 
@@ -20,20 +20,21 @@ Why use XState v5 instead of writing TLA+ + TLC specs, or hand-rolling a BFS gra
 
 TLA+ gives you two main checks via TLC: **safety invariants** (bad states never happen) and **temporal liveness with fairness** (every execution eventually reaches termination under weak fairness, written `<>Terminal`). On a finite workflow graph, both are properties of the **graph runner**, not unique to TLA+'s language:
 
-1. **XState v5 (`setup().createMachine()`)** gives you an immutable, typed state machine with `assign` transitions matching your Step Functions states.
-2. **`@xstate/graph` (`getAdjacencyMap`, `getSimplePaths`)** builds the exact reachable transition graph (`19` distinct states, `6` terminal paths) instead of maintaining a manual BFS queue.
+1. **`buildMachineFromAsl()` compiles `src/order_workflow.asl.json` into XState v5** (`StartAt`, `States`, `Next`, `Catch`, `Fail`, `Succeed`) and attaches domain task effects and invariants from your test oracle.
+2. **`@xstate/graph` (`getAdjacencyMap`, `getSimplePaths`)** builds the exact reachable transition graph (`19` distinct states, `6` terminal paths) from the real ASL topology instead of duplicating states by hand or maintaining a manual BFS queue.
 3. **`assertWeakFairTermination()`** runs a reverse reachability check over `getAdjacencyMap` to prove `<>Terminal` (every reachable state can still finish, zero deadlocks, and zero inescapable cycles).
-4. **XState `transition()`** replays real AWS Emulator `GetExecutionHistory` state names step by step without duplicating transition tables.
+4. **XState `transition()`** replays real AWS Emulator `GetExecutionHistory` state names step by step against the same ASL-backed machine.
 
-No JVM, no `.tla` syntax, and no manual BFS boilerplate in TypeScript.
+No JVM, no `.tla` syntax, and no duplicate transition tables to keep in sync.
 
-Here is how the repository separates workflow code (`src/`) from readable test building blocks (`tests/helpers/`):
+Here is how the repository separates production workflow code (`src/`) from readable test building blocks (`tests/helpers/`):
 
 | File | Role | What it owns |
 |---|---|---|
 | `src/order_workflow.asl.json` | Workflow source | Single 14-state Step Functions ASL definition |
-| `src/handlers/validate-order.ts` | Lambda source | External TypeScript handler (`InvalidOrderError` validation) |
-| `tests/helpers/model-checker.ts` | Proof building block | XState v5 machine, `@xstate/graph` explorer, weak-fair termination, trace verifier, and attestation |
+| `src/domain/order-contract.ts` | Domain contract | Shared order statuses, error codes, and amount validation rule |
+| `src/handlers/validate-order.ts` | Lambda source | External TypeScript handler importing `order-contract.ts` |
+| `tests/helpers/model-checker.ts` | Proof building block | Compiles ASL into XState v5, `@xstate/graph` explorer, weak-fair termination, trace verifier, and attestation |
 | `tests/helpers/emulator.ts` | Setup building block | Starts AWS Emulator, bundles the Lambda zip, and provisions AWS resources |
 | `tests/helpers/step-functions.ts` | Runner building block | Seeds DynamoDB, drives `StartExecution` and SQS callbacks, and reads side effects |
 
@@ -48,6 +49,8 @@ The project is in the [aws-emulator-stepfunctions-xstate-testing](https://github
 ```plaintext
 aws-emulator-stepfunctions-xstate-testing/
 ├── src/
+│   ├── domain/
+│   │   └── order-contract.ts
 │   ├── handlers/
 │   │   └── validate-order.ts
 │   └── order_workflow.asl.json
@@ -84,29 +87,22 @@ ValidateOrder (TypeScript Lambda via lambda:invoke)
                     └── MarkConfirmed -> OrderSucceeded
 ```
 
-`ValidateOrder` invokes our external TypeScript handler in `src/handlers/validate-order.ts`:
+`ValidateOrder` invokes our external TypeScript handler in `src/handlers/validate-order.ts`, which shares its error names, status constants, and validation rule with `src/domain/order-contract.ts`:
 
 ```ts
-export class InvalidOrderError extends Error {
-  public constructor(message: string) {
-    super(message);
-    this.name = "InvalidOrderError";
-  }
-}
-
-export async function handler(event: ValidateOrderEvent) {
-  if (!event.orderId || event.amount <= 0) {
-    throw new InvalidOrderError("Order amount must be greater than zero.");
-  }
+export async function handler(event: ValidateOrderEvent): Promise<ValidateOrderResult> {
+  assertValidOrderEvent(event);
   return { valid: true, orderId: event.orderId };
 }
 ```
 
 Two downstream states (`AuthorizePayment` and `ReserveInventory`) use `.waitForTaskToken`. That suffix tells Step Functions to send an SQS message carrying a `taskToken` and pause the execution until an external worker (here `tests/helpers/step-functions.ts`) replies with `SendTaskSuccess` or `SendTaskFailure`.
 
-## Step 1: Prove safety invariants and weak-fair termination with XState
+## Step 1: Compile ASL to XState and prove safety + weak-fair termination
 
-In `tests/helpers/model-checker.ts`, `orderWorkflowMachine` defines all 14 states in XState v5. Then `exploreAllPaths()` calls `getAdjacencyMap` and `getSimplePaths` from `@xstate/graph` across the 4 input combinations (`orderExists` in `{false, true}` and `amount` in `{0, 100}`). On every reachable state in the adjacency map, `assertWeakFairTermination(adj)` checks five safety invariants:
+In `tests/helpers/model-checker.ts`, `buildMachineFromAsl()` reads `src/order_workflow.asl.json`, creates XState v5 transitions from every `Next` and `Catch` rule in the real workflow, and binds `TASK_ORACLE` (the business guards and context effects per step using `ORDER_STATUS`, `WORKFLOW_ERROR`, and `isValidOrderAmount()` from `src/domain/order-contract.ts`).
+
+If someone deletes a `Catch` edge in `order_workflow.asl.json` or routes `ReserveInventory` past `RefundPayment`, `@xstate/graph` catches it directly on the real ASL topology before Docker even runs a container. Then `exploreAllPaths()` runs `getAdjacencyMap` and `getSimplePaths` across the 4 input combinations (`orderExists` in `{false, true}` and `amount` in `{0, 100}`), and `assertWeakFairTermination(adj)` checks five safety invariants:
 
 - `NoConfirmedWithoutValidationPaymentAndInventory`
 - `RefundedOnInventoryFailure`
@@ -119,15 +115,15 @@ In `tests/helpers/model-checker.ts`, `orderWorkflowMachine` defines all 14 state
   name: "RefundedOnInventoryFailure",
   check: (pc, ctx) =>
     pc !== "FailInventory" ||
-    (ctx.ledger === "REFUNDED" &&
+    (ctx.ledger === ORDER_STATUS.REFUNDED &&
       ctx.paymentAuthorized &&
       !ctx.inventoryReserved &&
       ctx.refundSent &&
-      ctx.failureError === "InventoryUnavailable"),
+      ctx.failureError === WORKFLOW_ERROR.INVENTORY_UNAVAILABLE),
 }
 ```
 
-It then builds reverse edges from `adjacencyMapToArray(adj)` and runs a backward BFS from every `status === "done"` (`type: "final"`) node. That proves two things at once: no non-terminal state has zero outgoing transitions (deadlock freedom), and every reachable state has a fair path to termination (`<>Terminal`, temporal liveness under weak fairness). In `0.07ms`, `exploreAllPaths()` visits `19` distinct states and returns all **6** reachable terminal paths:
+It then builds reverse edges from `adjacencyMapToArray(adj)` and runs a backward BFS from every `status === "done"` (`type: "final"`) node. That proves two things at once: no non-terminal state has zero outgoing transitions (deadlock freedom), and every reachable state has a fair path to termination (`<>Terminal`, temporal liveness under weak fairness). In `0.08ms`, `exploreAllPaths()` visits `19` distinct states and returns all **6** reachable terminal paths:
 
 1. `exists=false_amt=0_pay=NONE_inv=NONE` (`ValidateOrder -> RejectInvalidOrder`)
 2. `exists=true_amt=0_pay=NONE_inv=NONE` (`ValidateOrder -> RejectInvalidOrder`, DynamoDB keeps `EXISTING`)
@@ -290,7 +286,7 @@ Ran 10 tests across 1 file. [6.62s]
 **Negatives**
 
 - `@xstate/graph` + `assertWeakFairTermination()` proves weak-fair termination and safety on finite workflows, though it does not replace TLA+ symmetry reduction or strong-fairness properties across unbounded concurrent multi-actor systems.
-- State names in `tests/helpers/model-checker.ts` (`orderWorkflowMachine`) and `src/order_workflow.asl.json` must stay aligned, renaming one fails `buildCoverageAttestation()`.
+- Adding a new non-terminal state to `src/order_workflow.asl.json` requires adding a matching task contract in `TASK_ORACLE` inside `tests/helpers/model-checker.ts` (`buildMachineFromAsl()` throws immediately if one is missing).
 - `tests/helpers/step-functions.ts` assumes sequential runs per provisioned workflow so SQS `ReceiveMessage` polling does not hide another execution's callbacks.
 
 ## What I tested, and what I did not

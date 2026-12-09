@@ -8,6 +8,7 @@ import {
   StartExecutionCommand,
 } from "@aws-sdk/client-sfn";
 import { DeleteMessageCommand, ReceiveMessageCommand } from "@aws-sdk/client-sqs";
+import { WORKFLOW_ERROR } from "../../src/domain/order-contract.ts";
 import type { EmulatorClients, ProvisionedWorkflow } from "./emulator.ts";
 import type { ScenarioPath } from "./model-checker.ts";
 
@@ -91,7 +92,7 @@ export async function driveExecutionToCompletion(input: {
         clients,
         workflow.paymentQueueUrl,
         orderId,
-        scenario.paymentOutcome === "DECLINE" ? "PaymentDeclined" : null,
+        scenario.paymentOutcome === "DECLINE" ? WORKFLOW_ERROR.PAYMENT_DECLINED : null,
         { authorized: true },
       );
     }
@@ -100,7 +101,7 @@ export async function driveExecutionToCompletion(input: {
         clients,
         workflow.inventoryQueueUrl,
         orderId,
-        scenario.inventoryOutcome === "UNAVAILABLE" ? "InventoryUnavailable" : null,
+        scenario.inventoryOutcome === "UNAVAILABLE" ? WORKFLOW_ERROR.INVENTORY_UNAVAILABLE : null,
         { reserved: true },
       );
     }
