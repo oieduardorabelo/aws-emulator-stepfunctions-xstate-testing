@@ -1,12 +1,12 @@
 {
-  "name": "aws-emulator-stepfunctions-xstate-testing",
+  "name": "aws-emulator-stepfunctions-tla-testing",
   "version": "1.0.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "verify": "bun install && bun run typecheck && bun test --timeout 120000",
+    "verify": "bun install && bun run typecheck && bun test --timeout 180000",
     "typecheck": "tsc --noEmit",
-    "test": "bun test --timeout 120000"
+    "test": "bun test --timeout 180000"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.700.0",
@@ -14,8 +14,7 @@
     "@aws-sdk/client-lambda": "^3.1187.0",
     "@aws-sdk/client-sfn": "^3.700.0",
     "@aws-sdk/client-sqs": "^3.700.0",
-    "@smithy/node-http-handler": "^4.0.0",
-    "xstate": "^5.19.4"
+    "@smithy/node-http-handler": "^4.0.0"
   },
   "devDependencies": {
     "@types/bun": "latest",

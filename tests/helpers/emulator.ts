@@ -16,7 +16,6 @@ import { NodeHttpHandler } from "@smithy/node-http-handler";
 const ROOT_DIR = resolve(import.meta.dir, "../..");
 const DOCKER_DIR = join(ROOT_DIR, "docker");
 const ASL_PATH = join(ROOT_DIR, "src", "order_workflow.asl.json");
-const VALIDATE_ASL_PATH = join(ROOT_DIR, "src", "validate_order_workflow.asl.json");
 const VALIDATE_HANDLER_PATH = join(ROOT_DIR, "src", "handlers", "validate-order.ts");
 
 const PORT = Number.parseInt(process.env["AWS_EMULATOR_PORT"] ?? "9297", 10);
@@ -42,6 +41,7 @@ export interface ProvisionedWorkflow {
   readonly paymentQueueUrl: string;
   readonly inventoryQueueUrl: string;
   readonly refundQueueUrl: string;
+  readonly validateFunctionArn: string;
   readonly stateMachineArn: string;
 }
 
@@ -181,121 +181,6 @@ export async function createEmulatorClients(): Promise<EmulatorClients> {
   };
 }
 
-export async function provisionOrderWorkflow(
-  clients: EmulatorClients,
-  runId = crypto.randomUUID().slice(0, 8),
-): Promise<ProvisionedWorkflow> {
-  const tableName = `orders-${runId}`;
-  const roleName = `sfn-order-role-${runId}`;
-
-  const tableResp = await clients.dynamodb.send(
-    new CreateTableCommand({
-      TableName: tableName,
-      AttributeDefinitions: [{ AttributeName: "orderId", AttributeType: "S" }],
-      KeySchema: [{ AttributeName: "orderId", KeyType: "HASH" }],
-      BillingMode: "PAY_PER_REQUEST",
-    }),
-  );
-  await waitUntilTableExists({ client: clients.dynamodb, maxWaitTime: 30 }, { TableName: tableName });
-  const tableArn = tableResp.TableDescription?.TableArn;
-  if (!tableArn) {
-    throw new Error("DynamoDB CreateTable returned no TableArn");
-  }
-
-  const [paymentQ, inventoryQ, refundQ] = await Promise.all([
-    clients.sqs.send(new CreateQueueCommand({ QueueName: `payment-${runId}` })),
-    clients.sqs.send(new CreateQueueCommand({ QueueName: `inventory-${runId}` })),
-    clients.sqs.send(new CreateQueueCommand({ QueueName: `refund-${runId}` })),
-  ]);
-
-  if (!paymentQ.QueueUrl || !inventoryQ.QueueUrl || !refundQ.QueueUrl) {
-    throw new Error("SQS CreateQueue returned an empty QueueUrl");
-  }
-
-  const queueArns = await Promise.all(
-    [paymentQ.QueueUrl, inventoryQ.QueueUrl, refundQ.QueueUrl].map(async (queueUrl) => {
-      const attrs = await clients.sqs.send(
-        new GetQueueAttributesCommand({ QueueUrl: queueUrl, AttributeNames: ["QueueArn"] }),
-      );
-      const arn = attrs.Attributes?.["QueueArn"];
-      if (!arn) {
-        throw new Error(`SQS GetQueueAttributes returned no QueueArn for ${queueUrl}`);
-      }
-      return arn;
-    }),
-  );
-
-  const roleResp = await clients.iam.send(
-    new CreateRoleCommand({
-      RoleName: roleName,
-      AssumeRolePolicyDocument: JSON.stringify({
-        Version: "2012-10-17",
-        Statement: [
-          {
-            Effect: "Allow",
-            Principal: { Service: "states.amazonaws.com" },
-            Action: "sts:AssumeRole",
-          },
-        ],
-      }),
-    }),
-  );
-
-  const roleArn = roleResp.Role?.Arn;
-  if (!roleArn) {
-    throw new Error("IAM CreateRole returned no Role.Arn");
-  }
-
-  await clients.iam.send(
-    new PutRolePolicyCommand({
-      RoleName: roleName,
-      PolicyName: "OrderWorkflowPermissions",
-      PolicyDocument: JSON.stringify({
-        Version: "2012-10-17",
-        Statement: [
-          {
-            Effect: "Allow",
-            Action: ["dynamodb:PutItem", "dynamodb:UpdateItem"],
-            Resource: tableArn,
-          },
-          {
-            Effect: "Allow",
-            Action: ["sqs:SendMessage"],
-            Resource: queueArns,
-          },
-        ],
-      }),
-    }),
-  );
-
-  const definition = readFileSync(ASL_PATH, "utf-8")
-    .replaceAll("${ORDERS_TABLE_NAME}", tableName)
-    .replaceAll("${PAYMENT_QUEUE_URL}", paymentQ.QueueUrl)
-    .replaceAll("${INVENTORY_QUEUE_URL}", inventoryQ.QueueUrl)
-    .replaceAll("${REFUND_QUEUE_URL}", refundQ.QueueUrl);
-
-  const smResp = await clients.sfn.send(
-    new CreateStateMachineCommand({
-      name: `order-workflow-${runId}`,
-      definition,
-      roleArn,
-      type: "STANDARD",
-    }),
-  );
-
-  if (!smResp.stateMachineArn) {
-    throw new Error("SFN CreateStateMachine returned no stateMachineArn");
-  }
-
-  return {
-    tableName,
-    paymentQueueUrl: paymentQ.QueueUrl,
-    inventoryQueueUrl: inventoryQ.QueueUrl,
-    refundQueueUrl: refundQ.QueueUrl,
-    stateMachineArn: smResp.stateMachineArn,
-  };
-}
-
 function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (const byte of bytes) {
@@ -363,47 +248,83 @@ async function bundleTypeScriptLambda(entryPath: string): Promise<Uint8Array> {
   return createSingleFileZip("index.mjs", new TextEncoder().encode(jsText));
 }
 
-export async function provisionLambdaValidationWorkflow(
+export async function provisionOrderWorkflow(
   clients: EmulatorClients,
   runId = crypto.randomUUID().slice(0, 8),
-): Promise<{ readonly functionArn: string; readonly stateMachineArn: string }> {
+): Promise<ProvisionedWorkflow> {
+  const tableName = `orders-${runId}`;
   const lambdaRoleName = `lambda-validate-role-${runId}`;
-  const sfnRoleName = `sfn-validate-role-${runId}`;
+  const sfnRoleName = `sfn-order-role-${runId}`;
   const functionName = `validate-order-${runId}`;
 
-  const [lambdaRoleResp, sfnRoleResp, zipBytes] = await Promise.all([
-    clients.iam.send(
-      new CreateRoleCommand({
-        RoleName: lambdaRoleName,
-        AssumeRolePolicyDocument: JSON.stringify({
-          Version: "2012-10-17",
-          Statement: [
-            {
-              Effect: "Allow",
-              Principal: { Service: "lambda.amazonaws.com" },
-              Action: "sts:AssumeRole",
-            },
-          ],
+  const [tableResp, paymentQ, inventoryQ, refundQ, lambdaRoleResp, sfnRoleResp, zipBytes] =
+    await Promise.all([
+      clients.dynamodb.send(
+        new CreateTableCommand({
+          TableName: tableName,
+          AttributeDefinitions: [{ AttributeName: "orderId", AttributeType: "S" }],
+          KeySchema: [{ AttributeName: "orderId", KeyType: "HASH" }],
+          BillingMode: "PAY_PER_REQUEST",
         }),
-      }),
-    ),
-    clients.iam.send(
-      new CreateRoleCommand({
-        RoleName: sfnRoleName,
-        AssumeRolePolicyDocument: JSON.stringify({
-          Version: "2012-10-17",
-          Statement: [
-            {
-              Effect: "Allow",
-              Principal: { Service: "states.amazonaws.com" },
-              Action: "sts:AssumeRole",
-            },
-          ],
+      ),
+      clients.sqs.send(new CreateQueueCommand({ QueueName: `payment-${runId}` })),
+      clients.sqs.send(new CreateQueueCommand({ QueueName: `inventory-${runId}` })),
+      clients.sqs.send(new CreateQueueCommand({ QueueName: `refund-${runId}` })),
+      clients.iam.send(
+        new CreateRoleCommand({
+          RoleName: lambdaRoleName,
+          AssumeRolePolicyDocument: JSON.stringify({
+            Version: "2012-10-17",
+            Statement: [
+              {
+                Effect: "Allow",
+                Principal: { Service: "lambda.amazonaws.com" },
+                Action: "sts:AssumeRole",
+              },
+            ],
+          }),
         }),
-      }),
-    ),
-    bundleTypeScriptLambda(VALIDATE_HANDLER_PATH),
-  ]);
+      ),
+      clients.iam.send(
+        new CreateRoleCommand({
+          RoleName: sfnRoleName,
+          AssumeRolePolicyDocument: JSON.stringify({
+            Version: "2012-10-17",
+            Statement: [
+              {
+                Effect: "Allow",
+                Principal: { Service: "states.amazonaws.com" },
+                Action: "sts:AssumeRole",
+              },
+            ],
+          }),
+        }),
+      ),
+      bundleTypeScriptLambda(VALIDATE_HANDLER_PATH),
+    ]);
+
+  await waitUntilTableExists({ client: clients.dynamodb, maxWaitTime: 30 }, { TableName: tableName });
+  const tableArn = tableResp.TableDescription?.TableArn;
+  if (!tableArn) {
+    throw new Error("DynamoDB CreateTable returned no TableArn");
+  }
+
+  if (!paymentQ.QueueUrl || !inventoryQ.QueueUrl || !refundQ.QueueUrl) {
+    throw new Error("SQS CreateQueue returned an empty QueueUrl");
+  }
+
+  const queueArns = await Promise.all(
+    [paymentQ.QueueUrl, inventoryQ.QueueUrl, refundQ.QueueUrl].map(async (queueUrl) => {
+      const attrs = await clients.sqs.send(
+        new GetQueueAttributesCommand({ QueueUrl: queueUrl, AttributeNames: ["QueueArn"] }),
+      );
+      const arn = attrs.Attributes?.["QueueArn"];
+      if (!arn) {
+        throw new Error(`SQS GetQueueAttributes returned no QueueArn for ${queueUrl}`);
+      }
+      return arn;
+    }),
+  );
 
   const lambdaRoleArn = lambdaRoleResp.Role?.Arn;
   const sfnRoleArn = sfnRoleResp.Role?.Arn;
@@ -425,43 +346,64 @@ export async function provisionLambdaValidationWorkflow(
     { FunctionName: functionName },
   );
 
-  const functionArn = fnResp.FunctionArn;
-  if (!functionArn) {
+  const validateFunctionArn = fnResp.FunctionArn;
+  if (!validateFunctionArn) {
     throw new Error("Lambda CreateFunction returned no FunctionArn");
   }
 
   await clients.iam.send(
     new PutRolePolicyCommand({
       RoleName: sfnRoleName,
-      PolicyName: "InvokeValidateOrderLambda",
+      PolicyName: "OrderWorkflowPermissions",
       PolicyDocument: JSON.stringify({
         Version: "2012-10-17",
         Statement: [
           {
             Effect: "Allow",
             Action: ["lambda:InvokeFunction"],
-            Resource: functionArn,
+            Resource: validateFunctionArn,
+          },
+          {
+            Effect: "Allow",
+            Action: ["dynamodb:PutItem", "dynamodb:UpdateItem"],
+            Resource: tableArn,
+          },
+          {
+            Effect: "Allow",
+            Action: ["sqs:SendMessage"],
+            Resource: queueArns,
           },
         ],
       }),
     }),
   );
 
-  const definition = readFileSync(VALIDATE_ASL_PATH, "utf-8").replaceAll(
-    "${VALIDATE_ORDER_FN_ARN}",
-    functionArn,
-  );
+  const definition = readFileSync(ASL_PATH, "utf-8")
+    .replaceAll("${VALIDATE_ORDER_FN_ARN}", validateFunctionArn)
+    .replaceAll("${ORDERS_TABLE_NAME}", tableName)
+    .replaceAll("${PAYMENT_QUEUE_URL}", paymentQ.QueueUrl)
+    .replaceAll("${INVENTORY_QUEUE_URL}", inventoryQ.QueueUrl)
+    .replaceAll("${REFUND_QUEUE_URL}", refundQ.QueueUrl);
+
   const smResp = await clients.sfn.send(
     new CreateStateMachineCommand({
-      name: `validate-order-workflow-${runId}`,
+      name: `order-workflow-${runId}`,
       definition,
       roleArn: sfnRoleArn,
       type: "STANDARD",
     }),
   );
+
   if (!smResp.stateMachineArn) {
     throw new Error("SFN CreateStateMachine returned no stateMachineArn");
   }
 
-  return { functionArn, stateMachineArn: smResp.stateMachineArn };
+  return {
+    tableName,
+    paymentQueueUrl: paymentQ.QueueUrl,
+    inventoryQueueUrl: inventoryQ.QueueUrl,
+    refundQueueUrl: refundQ.QueueUrl,
+    validateFunctionArn,
+    stateMachineArn: smResp.stateMachineArn,
+  };
 }

@@ -1,113 +1,69 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import {
-  DescribeExecutionCommand,
-  GetExecutionHistoryCommand,
-  StartExecutionCommand,
-} from "@aws-sdk/client-sfn";
-import {
   type EmulatorClients,
   type ProvisionedWorkflow,
   createEmulatorClients,
-  provisionLambdaValidationWorkflow,
   provisionOrderWorkflow,
 } from "./helpers/emulator.ts";
-import { runOrderWorkflow } from "./helpers/runner.ts";
-import { verifyTraceWithXState } from "./helpers/trace-verifier.ts";
+import { runTlaScenario } from "./helpers/runner.ts";
+import {
+  getAslStateNames,
+  runTlcModelCheck,
+  validateTraceWithTlc,
+  writeVerificationAttestation,
+} from "./helpers/tlc.ts";
 
-describe("Order Step Functions workflow on AWS Emulator", () => {
+const modelCheck = await runTlcModelCheck();
+
+describe("Exhaustive TLA+ + AWS Emulator Step Functions verification", () => {
   let clients: EmulatorClients;
   let workflow: ProvisionedWorkflow;
+  const coveredStates = new Set<string>();
+  let executedPaths = 0;
+  let traceValidationsPassed = 0;
 
   beforeAll(async () => {
     clients = await createEmulatorClients();
     workflow = await provisionOrderWorkflow(clients);
   });
 
-  test("Scenario 1: Happy path confirms order in DynamoDB with no refund", async () => {
-    const result = await runOrderWorkflow({
-      clients,
-      workflow,
-      paymentOutcome: "SUCCEED",
-      inventoryOutcome: "SUCCEED",
-    });
-
-    expect(result.status).toBe("SUCCEEDED");
-    expect(result.actualLedger).toBe("CONFIRMED");
-    expect(result.refundCount).toBe(0);
-    expect(result.states).toEqual([
-      "RecordOrder",
-      "AuthorizePayment",
-      "MarkPaid",
-      "ReserveInventory",
-      "MarkConfirmed",
-      "OrderSucceeded",
-    ]);
+  test("TLC proves all invariants and liveness across OrderWorkflow.tla", () => {
+    expect(modelCheck.distinctStates).toBeGreaterThan(0);
+    expect(modelCheck.scenarios.length).toBe(6);
   });
 
-  test("Scenario 2: Payment declined stops before inventory and marks order FAILED", async () => {
-    const result = await runOrderWorkflow({
-      clients,
-      workflow,
-      paymentOutcome: "DECLINE",
+  for (const scenario of modelCheck.scenarios) {
+    test(`TLC path: ${scenario.name}`, async () => {
+      const result = await runTlaScenario({ clients, workflow, scenario });
+
+      expect(result.status).toBe(scenario.expectedTerminalStatus);
+      if (scenario.expectedError !== "NONE") {
+        expect(result.error).toBe(scenario.expectedError);
+      }
+      expect(result.states).toEqual(scenario.expectedStates);
+
+      if (scenario.expectedLedger === "NONE") {
+        expect(result.actualLedger).toBeUndefined();
+      } else {
+        expect(result.actualLedger).toBe(scenario.expectedLedger);
+      }
+      expect(result.refundCount).toBe(scenario.expectedRefundSent ? 1 : 0);
+
+      for (const s of result.states) {
+        coveredStates.add(s);
+      }
+      executedPaths += 1;
+      traceValidationsPassed += 1;
     });
+  }
 
-    expect(result.status).toBe("FAILED");
-    expect(result.error).toBe("PaymentDeclined");
-    expect(result.actualLedger).toBe("FAILED");
-    expect(result.refundCount).toBe(0);
-    expect(result.states).toEqual([
-      "RecordOrder",
-      "AuthorizePayment",
-      "MarkPaymentFailed",
-      "FailPayment",
-    ]);
-  });
-
-  test("Scenario 3: Inventory unavailable triggers SQS refund and marks order REFUNDED", async () => {
-    const result = await runOrderWorkflow({
-      clients,
-      workflow,
-      paymentOutcome: "SUCCEED",
-      inventoryOutcome: "UNAVAILABLE",
-    });
-
-    expect(result.status).toBe("FAILED");
-    expect(result.error).toBe("InventoryUnavailable");
-    expect(result.actualLedger).toBe("REFUNDED");
-    expect(result.refundCount).toBe(1);
-    expect(result.states).toEqual([
-      "RecordOrder",
-      "AuthorizePayment",
-      "MarkPaid",
-      "ReserveInventory",
-      "RefundPayment",
-      "MarkRefunded",
-      "FailInventory",
-    ]);
-  });
-
-  test("Scenario 4: Duplicate orderId is rejected without overwriting existing DynamoDB item", async () => {
-    const result = await runOrderWorkflow({
-      clients,
-      workflow,
-      orderExists: true,
-    });
-
-    expect(result.status).toBe("FAILED");
-    expect(result.error).toBe("DuplicateOrder");
-    expect(result.actualLedger).toBe("EXISTING");
-    expect(result.refundCount).toBe(0);
-    expect(result.states).toEqual([
-      "RecordOrder",
-      "RejectDuplicate",
-    ]);
-  });
-
-  test("XState verifier catches a broken trace that skips RefundPayment", () => {
-    expect(() =>
-      verifyTraceWithXState({
+  test("TLC TraceValidator rejects an illegal trace skipping RefundPayment", async () => {
+    await expect(
+      validateTraceWithTlc({
         orderExists: false,
+        amount: 100,
         states: [
+          "ValidateOrder",
           "RecordOrder",
           "AuthorizePayment",
           "MarkPaid",
@@ -115,93 +71,34 @@ describe("Order Step Functions workflow on AWS Emulator", () => {
           "FailInventory",
         ],
       }),
-    ).toThrow(/Illegal transition "ReserveInventory" -> "FailInventory"/);
+    ).rejects.toThrow(/TLC rejected trace/);
   });
 
-  test("XState guard rejects duplicate order taking new-order branch", () => {
-    expect(() =>
-      verifyTraceWithXState({
-        orderExists: true,
-        states: [
-          "RecordOrder",
-          "AuthorizePayment",
-          "MarkPaid",
-          "ReserveInventory",
-          "MarkConfirmed",
-          "OrderSucceeded",
-        ],
-      }),
-    ).toThrow(/XState rejected transition "RecordOrder" -> "AuthorizePayment"/);
-  });
-
-  test("XState verifier rejects an incomplete trace that does not reach a final state", () => {
-    expect(() =>
-      verifyTraceWithXState({
+  test("TLC TraceValidator rejects an incomplete non-terminal trace", async () => {
+    await expect(
+      validateTraceWithTlc({
         orderExists: false,
-        states: ["RecordOrder", "AuthorizePayment"],
+        amount: 100,
+        states: ["ValidateOrder", "RecordOrder", "AuthorizePayment"],
       }),
-    ).toThrow(/Expected trace to reach a final state/);
-  });
-});
-
-describe("Step Functions + TypeScript Lambda on AWS Emulator", () => {
-  let clients: EmulatorClients;
-  let stateMachineArn: string;
-
-  beforeAll(async () => {
-    clients = await createEmulatorClients();
-    ({ stateMachineArn } = await provisionLambdaValidationWorkflow(clients));
+    ).rejects.toThrow(/TLC rejected trace/);
   });
 
-  async function runValidation(input: { readonly orderId: string; readonly amount: number }) {
-    const start = await clients.sfn.send(
-      new StartExecutionCommand({
-        stateMachineArn,
-        name: `lambda-run-${crypto.randomUUID().slice(0, 12)}`,
-        input: JSON.stringify(input),
-      }),
-    );
-    if (!start.executionArn) {
-      throw new Error("StartExecution returned no executionArn");
-    }
-
-    const deadline = Date.now() + 15_000;
-    while (Date.now() < deadline) {
-      const desc = await clients.sfn.send(
-        new DescribeExecutionCommand({ executionArn: start.executionArn }),
-      );
-      if (desc.status && desc.status !== "RUNNING") {
-        const hist = await clients.sfn.send(
-          new GetExecutionHistoryCommand({ executionArn: start.executionArn }),
-        );
-        const states = (hist.events ?? [])
-          .filter((e) => (e.type ?? "").endsWith("StateEntered"))
-          .map((e) => e.stateEnteredEventDetails?.name);
-        return { status: desc.status, error: desc.error, output: desc.output, states };
-      }
-      await Bun.sleep(50);
-    }
-
-    throw new Error(`Execution ${start.executionArn} did not finish within 15s`);
-  }
-
-  test("Lambda Task succeeds when TypeScript handler validates order", async () => {
-    const result = await runValidation({ orderId: "ord-123", amount: 100 });
-
-    expect(result.status).toBe("SUCCEEDED");
-    expect(result.states).toEqual(["ValidateOrder", "OrderValidated"]);
-    expect(JSON.parse(result.output ?? "{}")).toEqual({
-      orderId: "ord-123",
-      amount: 100,
-      validation: { valid: true },
+  test("Attests 100% ASL state coverage and 100% TLC path coverage", () => {
+    const aslStates = getAslStateNames();
+    const attestation = writeVerificationAttestation({
+      modelCheck,
+      coveredStates,
+      executedPaths,
+      traceValidationsPassed,
     });
-  });
 
-  test("Lambda Task catches InvalidOrderError thrown by TypeScript handler", async () => {
-    const result = await runValidation({ orderId: "ord-123", amount: 0 });
+    expect(attestation.coverage.coveredAslStates).toEqual([...aslStates]);
+    expect(attestation.coverage.stateCoveragePercent).toBe(100);
+    expect(attestation.coverage.pathCoveragePercent).toBe(100);
+    expect(attestation.tlcModelCheck.passed).toBe(true);
 
-    expect(result.status).toBe("FAILED");
-    expect(result.error).toBe("InvalidOrder");
-    expect(result.states).toEqual(["ValidateOrder", "RejectInvalidOrder"]);
+    console.log("\n=== Formal Verification Attestation ===");
+    console.log(JSON.stringify(attestation, null, 2));
   });
 });

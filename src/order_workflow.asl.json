@@ -1,7 +1,34 @@
 {
-  "Comment": "Order fulfillment saga tested with AWS Emulator and XState",
-  "StartAt": "RecordOrder",
+  "Comment": "Single 14-state order saga combining an external TypeScript Lambda with DynamoDB and SQS",
+  "StartAt": "ValidateOrder",
   "States": {
+    "ValidateOrder": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${VALIDATE_ORDER_FN_ARN}",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "valid.$": "$.Payload.valid"
+      },
+      "ResultPath": "$.validation",
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "InvalidOrderError"
+          ],
+          "ResultPath": "$.error",
+          "Next": "RejectInvalidOrder"
+        }
+      ],
+      "Next": "RecordOrder"
+    },
+    "RejectInvalidOrder": {
+      "Type": "Fail",
+      "Error": "InvalidOrder",
+      "Cause": "Order validation failed in Lambda."
+    },
     "RecordOrder": {
       "Type": "Task",
       "Resource": "arn:aws:states:::dynamodb:putItem",

@@ -8,22 +8,13 @@ import {
   StartExecutionCommand,
 } from "@aws-sdk/client-sfn";
 import { DeleteMessageCommand, ReceiveMessageCommand } from "@aws-sdk/client-sqs";
-import type { WorkflowState } from "../../src/order-machine.ts";
 import type { EmulatorClients, ProvisionedWorkflow } from "./emulator.ts";
-import { extractStatesFromHistory, verifyTraceWithXState } from "./trace-verifier.ts";
-
-export interface RunOrderInput {
-  readonly clients: EmulatorClients;
-  readonly workflow: ProvisionedWorkflow;
-  readonly orderExists?: boolean;
-  readonly paymentOutcome?: "SUCCEED" | "DECLINE";
-  readonly inventoryOutcome?: "SUCCEED" | "UNAVAILABLE";
-}
+import { type TlaScenario, extractStatesFromHistory, validateTraceWithTlc } from "./tlc.ts";
 
 export interface RunOrderResult {
   readonly status: string;
   readonly error: string | undefined;
-  readonly states: readonly WorkflowState[];
+  readonly states: readonly string[];
   readonly actualLedger: string | undefined;
   readonly refundCount: number;
 }
@@ -70,12 +61,15 @@ async function replyCallback(
   return false;
 }
 
-export async function runOrderWorkflow(input: RunOrderInput): Promise<RunOrderResult> {
-  const { clients, workflow } = input;
-  const orderExists = input.orderExists ?? false;
+export async function runTlaScenario(input: {
+  readonly clients: EmulatorClients;
+  readonly workflow: ProvisionedWorkflow;
+  readonly scenario: TlaScenario;
+}): Promise<RunOrderResult> {
+  const { clients, workflow, scenario } = input;
   const orderId = `ord-${crypto.randomUUID().slice(0, 10)}`;
 
-  if (orderExists) {
+  if (scenario.orderExists) {
     await clients.dynamodb.send(
       new PutItemCommand({
         TableName: workflow.tableName,
@@ -92,7 +86,7 @@ export async function runOrderWorkflow(input: RunOrderInput): Promise<RunOrderRe
     new StartExecutionCommand({
       stateMachineArn: workflow.stateMachineArn,
       name: `run-${crypto.randomUUID().slice(0, 12)}`,
-      input: JSON.stringify({ orderId, amount: 100 }),
+      input: JSON.stringify({ orderId, amount: scenario.amount }),
     }),
   );
   if (!start.executionArn) {
@@ -106,21 +100,21 @@ export async function runOrderWorkflow(input: RunOrderInput): Promise<RunOrderRe
   let inventoryReplied = false;
 
   while (Date.now() < deadline) {
-    if (input.paymentOutcome && !paymentReplied) {
+    if (scenario.paymentOutcome && !paymentReplied) {
       paymentReplied = await replyCallback(
         clients,
         workflow.paymentQueueUrl,
         orderId,
-        input.paymentOutcome === "DECLINE" ? "PaymentDeclined" : null,
+        scenario.paymentOutcome === "DECLINE" ? "PaymentDeclined" : null,
         { authorized: true },
       );
     }
-    if (input.inventoryOutcome && !inventoryReplied) {
+    if (scenario.inventoryOutcome && !inventoryReplied) {
       inventoryReplied = await replyCallback(
         clients,
         workflow.inventoryQueueUrl,
         orderId,
-        input.inventoryOutcome === "UNAVAILABLE" ? "InventoryUnavailable" : null,
+        scenario.inventoryOutcome === "UNAVAILABLE" ? "InventoryUnavailable" : null,
         { reserved: true },
       );
     }
@@ -155,12 +149,11 @@ export async function runOrderWorkflow(input: RunOrderInput): Promise<RunOrderRe
   } while (nextToken);
 
   const states = extractStatesFromHistory(events);
-  const expectedCtx = verifyTraceWithXState({ states, orderExists });
-  if (expectedCtx.failureError !== (error ?? "NONE")) {
-    throw new Error(
-      `Execution error "${error ?? "NONE"}" did not match XState model "${expectedCtx.failureError}"`,
-    );
-  }
+  await validateTraceWithTlc({
+    states,
+    orderExists: scenario.orderExists,
+    amount: scenario.amount,
+  });
 
   const itemResp = await clients.dynamodb.send(
     new GetItemCommand({ TableName: workflow.tableName, Key: { orderId: { S: orderId } } }),
